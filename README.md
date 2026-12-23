@@ -1,3 +1,6 @@
+> [!WARNING]
+> **AI Disclosure:** This is an unofficial personal fork of [blakeblackshear/frigate](https://github.com/blakeblackshear/frigate). All modifications on top of upstream (dependency updates, security and performance patches, and Docker/build adjustments) were generated with AI assistance (Antigravity). This repository is **not** affiliated with or supported by Frigate, Inc. Review the changes and use at your own risk—for the official release, use [upstream Frigate](https://github.com/blakeblackshear/frigate).
+
 <p align="center">
   <img align="center" alt="logo" src="docs/static/img/branding/frigate.png">
 </p>
