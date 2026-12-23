@@ -8,7 +8,7 @@ JETPACK6_ARGS := ARCH=arm64 BASE_IMAGE=$(JETPACK6_BASE) SLIM_BASE=$(JETPACK6_BAS
 
 local-trt: version
 	$(X86_DGPU_ARGS) docker buildx bake --file=docker/tensorrt/trt.hcl tensorrt \
-		--set tensorrt.tags=frigate:latest-tensorrt \
+		--set tensorrt.tags=frigate:latest-local-tensorrt \
 		--load
 
 local-trt-jp5: version
