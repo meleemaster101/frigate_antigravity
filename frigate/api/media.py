@@ -16,6 +16,7 @@ from typing import IO, Any
 from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
+import aiofiles
 import cv2
 import numpy as np
 from fastapi import APIRouter, Depends, Path, Query, Request, Response
@@ -229,7 +230,7 @@ async def camera_ptz_info(request: Request, camera_name: str):
     dependencies=[Depends(require_camera_access)],
     description="Returns the latest frame from the specified camera in the requested format (jpg, png, webp). Falls back to preview frames if the camera is offline.",
 )
-async def latest_frame(
+def latest_frame(
     request: Request,
     camera_name: str,
     extension: Extension,
@@ -556,6 +557,10 @@ def _run_clip_download(ffmpeg_cmd: list[str], file_path: str) -> Iterator[bytes]
         FilePath(file_path).unlink(missing_ok=True)
 
 
+MAX_CLIP_PADDING_SECONDS = 300
+MAX_CLIP_DURATION_SECONDS = 24 * 60 * 60
+
+
 @router.get(
     "/{camera_name}/start/{start_ts}/end/{end_ts}/clip.mp4",
     dependencies=[Depends(require_camera_access)],
@@ -567,31 +572,20 @@ async def recording_clip(
     start_ts: float,
     end_ts: float,
 ):
-    def get_clip_query(stream_type: str):
-        return (
-            Recordings.select(
-                Recordings.path,
-                Recordings.start_time,
-                Recordings.end_time,
-            )
-            .where(recording_overlap(start_ts, end_ts))
-            .where(Recordings.camera == camera_name)
-            .where(Recordings.stream_type == stream_type)
-            .order_by(Recordings.start_time.asc())
-        )
-
-    # never mix streams in one concat; use main when available and
-    # fall back to sub for expired-main history
-    recordings = get_clip_query(STREAM_TYPE_MAIN)
-
-    if recordings.count() == 0:
-        recordings = get_clip_query(STREAM_TYPE_SUB)
-
-    if recordings.count() == 0:
+    if end_ts < start_ts:
         return JSONResponse(
             content={
                 "success": False,
-                "message": "No recordings found for the specified time range",
+                "message": "Invalid time range: end timestamp must be >= start timestamp",
+            },
+            status_code=400,
+        )
+
+    if end_ts - start_ts > MAX_CLIP_DURATION_SECONDS:
+        return JSONResponse(
+            content={
+                "success": False,
+                "message": f"Requested clip duration exceeds maximum of {MAX_CLIP_DURATION_SECONDS} seconds",
             },
             status_code=400,
         )
@@ -599,20 +593,6 @@ async def recording_clip(
     file_name = sanitize_filename(
         f"playlist_{camera_name}_{start_ts}-{end_ts}_{os.urandom(4).hex()}.txt"
     )
-    file_path = os.path.join(CACHE_DIR, file_name)
-    with open(file_path, "w") as file:
-        clip: Recordings
-        for clip in recordings:
-            file.write(f"file '{clip.path}'\n")
-
-            # if this is the starting clip, add an inpoint
-            if clip.start_time < start_ts:
-                file.write(f"inpoint {int(start_ts - clip.start_time)}\n")
-
-            # if this is the ending clip, add an outpoint
-            if clip.end_time > end_ts:
-                file.write(f"outpoint {int(end_ts - clip.start_time)}\n")
-
     if len(file_name) > 1000:
         return JSONResponse(
             content={
@@ -620,6 +600,59 @@ async def recording_clip(
                 "message": "Filename exceeded max length of 1000",
             },
             status_code=403,
+        )
+
+    file_path = os.path.join(CACHE_DIR, file_name)
+
+    def _query_and_write_playlist() -> bool:
+        def get_clip_query(stream_type: str):
+            return (
+                Recordings.select(
+                    Recordings.path,
+                    Recordings.start_time,
+                    Recordings.end_time,
+                )
+                .where(recording_overlap(start_ts, end_ts))
+                .where(Recordings.camera == camera_name)
+                .where(Recordings.stream_type == stream_type)
+                .order_by(Recordings.start_time.asc())
+            )
+
+        # never mix streams in one concat; use main when available and
+        # fall back to sub for expired-main history
+        clips = list(get_clip_query(STREAM_TYPE_MAIN))
+        if not clips:
+            clips = list(get_clip_query(STREAM_TYPE_SUB))
+        if not clips:
+            return False
+
+        try:
+            with open(file_path, "w") as file:
+                for clip in clips:
+                    file.write(f"file '{clip.path}'\n")
+
+                    # if this is the starting clip, add an inpoint
+                    if clip.start_time < start_ts:
+                        file.write(f"inpoint {int(start_ts - clip.start_time)}\n")
+
+                    # if this is the ending clip, add an outpoint
+                    if clip.end_time > end_ts:
+                        file.write(f"outpoint {int(end_ts - clip.start_time)}\n")
+        except Exception:
+            if os.path.exists(file_path):
+                os.unlink(file_path)
+            raise
+
+        return True
+
+    has_recordings = await asyncio.to_thread(_query_and_write_playlist)
+    if not has_recordings:
+        return JSONResponse(
+            content={
+                "success": False,
+                "message": "No recordings found for the specified time range",
+            },
+            status_code=400,
         )
 
     config: FrigateConfig = request.app.frigate_config
@@ -988,7 +1021,9 @@ async def event_snapshot(
     frame_time = 0
 
     try:
-        event = Event.get(Event.id == event_id, Event.end_time != None)
+        event = await asyncio.to_thread(
+            Event.get, Event.id == event_id, Event.end_time != None
+        )
         await require_camera_access(event.camera, request=request)
     except DoesNotExist:
         event = None
@@ -1006,7 +1041,8 @@ async def event_snapshot(
             snapshot_settings = _resolve_snapshot_settings(
                 request.app.frigate_config.cameras[event.camera].snapshots, params
             )
-            jpg_bytes, frame_time = get_event_snapshot_bytes(
+            jpg_bytes, frame_time = await asyncio.to_thread(
+                get_event_snapshot_bytes,
                 event,
                 ext="jpg",
                 timestamp=snapshot_settings["timestamp"],
@@ -1097,12 +1133,12 @@ async def event_thumbnail(
     thumbnail_bytes = None
     event_complete = False
     try:
-        event: Event = Event.get(Event.id == event_id)
+        event: Event = await asyncio.to_thread(Event.get, Event.id == event_id)
         await require_camera_access(event.camera, request=request)
         if event.end_time is not None:
             event_complete = True
 
-        thumbnail_bytes = get_event_thumbnail_bytes(event)
+        thumbnail_bytes = await asyncio.to_thread(get_event_thumbnail_bytes, event)
     except DoesNotExist:
         thumbnail_bytes = None
 
@@ -1335,7 +1371,7 @@ async def event_snapshot_clean(request: Request, event_id: str, download: bool =
     webp_bytes = None
     event_complete = False
     try:
-        event = Event.get(Event.id == event_id)
+        event = await asyncio.to_thread(Event.get, Event.id == event_id)
         event_complete = event.end_time is not None
         await require_camera_access(event.camera, request=request)
         snapshot_config = request.app.frigate_config.cameras[event.camera].snapshots
@@ -1447,10 +1483,12 @@ async def event_snapshot_clean(request: Request, event_id: str, download: bool =
 async def event_clip(
     request: Request,
     event_id: str,
-    padding: int = Query(0, description="Padding to apply to clip."),
+    padding: int = Query(
+        0, ge=0, le=MAX_CLIP_PADDING_SECONDS, description="Padding to apply to clip."
+    ),
 ):
     try:
-        event: Event = Event.get(Event.id == event_id)
+        event: Event = await asyncio.to_thread(Event.get, Event.id == event_id)
     except DoesNotExist:
         return JSONResponse(
             content={"success": False, "message": "Event not found"}, status_code=404
@@ -1479,10 +1517,14 @@ async def event_clip(
 async def review_clip(
     request: Request,
     review_id: str,
-    padding: int = Query(0, description="Padding to apply to clip."),
+    padding: int = Query(
+        0, ge=0, le=MAX_CLIP_PADDING_SECONDS, description="Padding to apply to clip."
+    ),
 ):
     try:
-        review: ReviewSegment = ReviewSegment.get(ReviewSegment.id == review_id)
+        review: ReviewSegment = await asyncio.to_thread(
+            ReviewSegment.get, ReviewSegment.id == review_id
+        )
     except DoesNotExist:
         return JSONResponse(
             content={"success": False, "message": "Review not found"}, status_code=404
@@ -1505,7 +1547,7 @@ async def review_clip(
 )
 async def event_preview(request: Request, event_id: str):
     try:
-        event: Event = Event.get(Event.id == event_id)
+        event: Event = await asyncio.to_thread(Event.get, Event.id == event_id)
     except DoesNotExist:
         return JSONResponse(
             content={"success": False, "message": "Event not found"}, status_code=404
@@ -1896,7 +1938,9 @@ async def review_preview(
     format: str = Query(default="gif", json_schema_extra={"enum": ["gif", "mp4"]}),
 ):
     try:
-        review: ReviewSegment = ReviewSegment.get(ReviewSegment.id == event_id)
+        review: ReviewSegment = await asyncio.to_thread(
+            ReviewSegment.get, ReviewSegment.id == event_id
+        )
     except DoesNotExist:
         return JSONResponse(
             content=({"success": False, "message": "Review segment not found"}),
@@ -1950,10 +1994,10 @@ async def preview_thumbnail(request: Request, file_name: str):
     preview_dir = os.path.join(CACHE_DIR, "preview_frames")
 
     try:
-        with open(
+        async with aiofiles.open(
             os.path.join(preview_dir, safe_file_name_current), "rb"
         ) as image_file:
-            jpg_bytes = image_file.read()
+            jpg_bytes = await image_file.read()
     except FileNotFoundError:
         return JSONResponse(
             content=({"success": False, "message": "Image file not found"}),

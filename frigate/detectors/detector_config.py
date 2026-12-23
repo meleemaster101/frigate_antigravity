@@ -12,6 +12,7 @@ from pydantic.fields import PrivateAttr
 from frigate.const import DEFAULT_ATTRIBUTE_LABEL_MAP, MODEL_CACHE_DIR
 from frigate.plus import PlusApi, PlusRateLimitError, load_plus_model_info
 from frigate.util.builtin import generate_color_palette, load_labels
+from frigate.util.path import safe_join
 
 logger = logging.getLogger(__name__)
 
@@ -191,14 +192,17 @@ class ModelConfig(BaseModel):
 
         model_id = self.path[7:]
         self._plus_id = model_id
-        self.path = os.path.join(MODEL_CACHE_DIR, model_id)
+        safe_model_path = safe_join(MODEL_CACHE_DIR, model_id)
+        if safe_model_path is None:
+            raise ValueError(f"Invalid Frigate+ model id: {model_id}")
+        self.path = safe_model_path
         model_info_path = f"{self.path}.json"
 
         # download the model if it doesn't exist
         if not os.path.isfile(self.path):
             try:
                 download_url = plus_api.get_model_download_url(model_id)
-                r = requests.get(download_url)
+                r = requests.get(download_url, timeout=(10, 120))
             except requests.exceptions.ConnectionError as e:
                 raise ValueError(
                     f"Unable to connect to Frigate+ to download model {model_id}"

@@ -2,13 +2,14 @@ import glob
 import logging
 import os
 import shutil
-import urllib.request
+import tempfile
 import zipfile
 from queue import Queue
 from typing import ClassVar, Literal
 
 import cv2
 import numpy as np
+import requests
 from pydantic import BaseModel, ConfigDict, Field
 
 from frigate.detectors.detection_api import DetectionApi
@@ -27,6 +28,21 @@ from frigate.util.runtime_deps import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_extract_zip(zip_ref: zipfile.ZipFile, dest_dir: str) -> None:
+    """Validate archive members stay within dest_dir and contain no symlinks before extracting."""
+    dest_real = os.path.realpath(dest_dir)
+    for member in zip_ref.infolist():
+        if (member.external_attr >> 16) & 0o170000 == 0o120000:
+            raise ValueError(f"Refusing to extract symlink from zip: {member.filename}")
+        target = os.path.realpath(os.path.join(dest_real, member.filename))
+        if os.path.commonpath([dest_real, target]) != dest_real:
+            raise ValueError(
+                f"Refusing to extract path outside destination: {member.filename}"
+            )
+    zip_ref.extractall(dest_dir)
+
 
 DETECTOR_KEY = "memryx"
 
@@ -274,7 +290,7 @@ class MemryXDetector(DetectionApi):
                 os.makedirs(custom_dir, exist_ok=True)
 
                 with zipfile.ZipFile(self.memx_model_path, "r") as zip_ref:
-                    zip_ref.extractall(custom_dir)
+                    _safe_extract_zip(zip_ref, custom_dir)
                 logger.info(f"Custom model extracted to {custom_dir}.")
 
                 # Find .dfp and optional *_post.onnx recursively
@@ -343,12 +359,29 @@ class MemryXDetector(DetectionApi):
 
             try:
                 if not os.path.exists(zip_path):
-                    urllib.request.urlretrieve(self.model_url, zip_path)
+                    tmp_path = None
+                    try:
+                        with requests.get(
+                            self.model_url, stream=True, timeout=(10, 120)
+                        ) as response:
+                            response.raise_for_status()
+                            fd, tmp_path = tempfile.mkstemp(
+                                dir=self.cache_dir, suffix=".zip.part"
+                            )
+                            with os.fdopen(fd, "wb") as tmp_file:
+                                for chunk in response.iter_content(chunk_size=8192):
+                                    if chunk:
+                                        tmp_file.write(chunk)
+                        os.replace(tmp_path, zip_path)
+                        tmp_path = None
+                    finally:
+                        if tmp_path and os.path.exists(tmp_path):
+                            os.remove(tmp_path)
                     logger.info(f"Model ZIP downloaded to {zip_path}. Extracting...")
 
                 if not os.path.exists(model_subdir):
                     with zipfile.ZipFile(zip_path, "r") as zip_ref:
-                        zip_ref.extractall(self.cache_dir)
+                        _safe_extract_zip(zip_ref, self.cache_dir)
                     logger.info(f"Model extracted to {self.cache_dir}.")
 
                 # Re-assign model paths after extraction

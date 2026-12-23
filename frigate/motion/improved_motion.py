@@ -45,6 +45,8 @@ class ImprovedMotionDetector(MotionDetector):
         self.contrast_values = np.zeros((contrast_frame_history, 2), np.uint8)
         self.contrast_values[:, 1:2] = 255
         self.contrast_values_index = 0
+        self._contrast_lut_key: tuple[float, float] | None = None
+        self._contrast_lut: np.ndarray | None = None
         self.ptz_metrics = ptz_metrics
         self.autotracking_enabled = autotracking_enabled
         self.last_stop_time: float | None = None
@@ -86,9 +88,9 @@ class ImprovedMotionDetector(MotionDetector):
 
         # Improve contrast
         if self.config.improve_contrast:
-            # TODO tracking moving average of min/max to avoid sudden contrast changes
-            min_value = np.percentile(resized_frame, 4).astype(np.uint8)
-            max_value = np.percentile(resized_frame, 96).astype(np.uint8)
+            min_value, max_value = np.percentile(resized_frame, (4, 96)).astype(
+                np.uint8
+            )
             # skip contrast calcs if the image is a single color
             if min_value < max_value:
                 # keep track of the last 50 contrast values
@@ -101,11 +103,17 @@ class ImprovedMotionDetector(MotionDetector):
                     self.contrast_values_index = 0
 
                 avg_min, avg_max = np.mean(self.contrast_values, axis=0)
+                lut_key = (float(avg_min), float(avg_max))
+                if lut_key != self._contrast_lut_key or self._contrast_lut is None:
+                    vals = np.clip(
+                        np.arange(256, dtype=np.float64), avg_min, avg_max
+                    )
+                    self._contrast_lut = (
+                        ((vals - avg_min) / (avg_max - avg_min)) * 255
+                    ).astype(np.uint8)
+                    self._contrast_lut_key = lut_key
 
-                resized_frame = np.clip(resized_frame, avg_min, avg_max)
-                resized_frame = (
-                    ((resized_frame - avg_min) / (avg_max - avg_min)) * 255
-                ).astype(np.uint8)
+                resized_frame = cv2.LUT(resized_frame, self._contrast_lut)
 
         if self.save_images:
             contrasted_saved = resized_frame.copy()

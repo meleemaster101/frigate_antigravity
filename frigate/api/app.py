@@ -747,12 +747,13 @@ def config_save(save_option: str, body: Any = Body(media_type="text/plain")):
             status_code=400,
         )
 
-    except Exception:
+    except Exception as e:
+        logger.exception("Error validating configuration")
         return JSONResponse(
             content=(
                 {
                     "success": False,
-                    "message": f"\nYour configuration is invalid.\nSee the official documentation at docs.frigate.video.\n\n{escape(str(traceback.format_exc()))}",
+                    "message": f"\nYour configuration is invalid.\nSee the official documentation at docs.frigate.video.\n\n{escape(str(e))}",
                 }
             ),
             status_code=400,
@@ -1395,11 +1396,10 @@ async def logs(
 ):
     """Get logs for the requested service (frigate/nginx/go2rtc)"""
 
-    def download_logs(service_location: str):
+    async def download_logs(service_location: str):
         try:
-            file = open(service_location)
-            contents = file.read()
-            file.close()
+            async with aiofiles.open(service_location) as file:
+                contents = await file.read()
             return JSONResponse(jsonable_encoder(contents))
         except FileNotFoundError as e:
             logger.error(e)
@@ -1443,7 +1443,7 @@ async def logs(
         )
 
     if download:
-        return download_logs(service_location)
+        return await download_logs(service_location)
 
     if stream:
         # unbuffered so nginx gzip flushes each chunk instead of holding a full block

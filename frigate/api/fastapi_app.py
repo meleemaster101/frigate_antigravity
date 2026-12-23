@@ -125,12 +125,13 @@ def create_fastapi_app(
         if database.is_closed():
             database.connect()
 
-        response = await call_next(request)
-
-        # After request https://stackoverflow.com/a/75487519
-        if not database.is_closed():
-            database.close()
-        return response
+        try:
+            response = await call_next(request)
+            return response
+        finally:
+            # After request https://stackoverflow.com/a/75487519
+            if not database.is_closed():
+                database.close()
 
     # Rate limiter (used for login endpoint)
     if frigate_config.auth.failed_login_rate_limit is None:

@@ -40,6 +40,25 @@ export default defineConfig({
       },
       output: {
         keepNames: true,
+        codeSplitting: {
+          groups: [
+            {
+              name: "react-vendor",
+              test: /node_modules[\\/](react|react-dom|react-router|react-router-dom|scheduler)[\\/]/,
+              priority: 20,
+            },
+            {
+              name: "radix-vendor",
+              test: /node_modules[\\/]@radix-ui[\\/]/,
+              priority: 15,
+            },
+            {
+              name: "i18n-vendor",
+              test: /node_modules[\\/](i18next|react-i18next|i18next-http-backend)[\\/]/,
+              priority: 15,
+            },
+          ],
+        },
       },
     },
   },

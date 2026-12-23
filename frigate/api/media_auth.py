@@ -267,6 +267,9 @@ def check_camera_access(role: str, camera: str, frigate_config: FrigateConfig) -
     if role == "admin":
         return True
 
+    if role == "none":
+        return False
+
     roles_dict = frigate_config.auth.roles
     if not roles_dict.get(role):
         return True

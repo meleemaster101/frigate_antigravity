@@ -73,6 +73,9 @@ def get_vapid_pub_key(request: Request):
     return JSONResponse(content=utils.b64urlencode(raw_pub), status_code=200)
 
 
+MAX_NOTIFICATION_TOKENS_PER_USER = 50
+
+
 @router.post(
     "/notifications/register",
     dependencies=[Depends(allow_any_authenticated())],
@@ -83,8 +86,12 @@ def get_vapid_pub_key(request: Request):
 )
 def register_notifications(request: Request, body: dict = None):
     if request.app.frigate_config.auth.enabled:
-        # FIXME: For FastAPI the remote-user is not being populated
-        username = request.headers.get("remote-user") or "admin"
+        username = request.headers.get("remote-user")
+        if not username or username == "anonymous":
+            return JSONResponse(
+                content={"success": False, "message": "Authentication required."},
+                status_code=401,
+            )
     else:
         username = "admin"
 
@@ -108,13 +115,8 @@ def register_notifications(request: Request, body: dict = None):
             status_code=400,
         )
 
-    updated = (
-        User.update(notification_tokens=User.notification_tokens.append(sub))
-        .where(User.username == username)
-        .execute()
-    )
-
-    if not updated:
+    user = User.get_or_none(User.username == username)
+    if user is None:
         logger.warning(
             "Rejected notification registration for unknown user %s", username
         )
@@ -122,6 +124,19 @@ def register_notifications(request: Request, body: dict = None):
             content=({"success": False, "message": "Could not find user."}),
             status_code=404,
         )
+
+    endpoint = sub.get("endpoint")
+    existing_tokens = user.notification_tokens or []
+    tokens = [
+        token
+        for token in existing_tokens
+        if not (isinstance(token, dict) and token.get("endpoint") == endpoint)
+    ]
+    tokens.append(sub)
+    if len(tokens) > MAX_NOTIFICATION_TOKENS_PER_USER:
+        tokens = tokens[-MAX_NOTIFICATION_TOKENS_PER_USER:]
+
+    User.update(notification_tokens=tokens).where(User.username == username).execute()
 
     return JSONResponse(
         content=({"success": True, "message": "Successfully saved token."}),

@@ -46,10 +46,12 @@ class RequestStore:
     A thread-safe hash-based response store that handles creating requests.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, maxsize: int = 64) -> None:
         self.request_counter = 0
         self.request_counter_lock = threading.Lock()
-        self.input_queue: queue.Queue[tuple[int, ndarray]] = queue.Queue()
+        self.input_queue: queue.Queue[tuple[int, ndarray]] = queue.Queue(
+            maxsize=maxsize
+        )
 
     def __get_request_id(self) -> int:
         with self.request_counter_lock:

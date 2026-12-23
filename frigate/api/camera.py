@@ -23,6 +23,7 @@ from frigate.api.auth import (
     _get_stream_owner_cameras,
     allow_any_authenticated,
     get_current_user,
+    invalidate_go2rtc_streams_cache,
     require_go2rtc_stream_access,
     require_role,
 )
@@ -223,6 +224,7 @@ def go2rtc_add_stream(request: Request, stream_name: str, src: str = ""):
                 ),
                 status_code=r.status_code,
             )
+        invalidate_go2rtc_streams_cache(request.app)
         return JSONResponse(
             content={"success": True, "message": "Stream added successfully"}
         )
@@ -242,7 +244,7 @@ def go2rtc_add_stream(request: Request, stream_name: str, src: str = ""):
 @router.delete(
     "/go2rtc/streams/{stream_name}", dependencies=[Depends(require_role(["admin"]))]
 )
-def go2rtc_delete_stream(stream_name: str):
+def go2rtc_delete_stream(request: Request, stream_name: str):
     """Delete a go2rtc stream."""
     try:
         r = requests.delete(
@@ -258,6 +260,7 @@ def go2rtc_delete_stream(stream_name: str):
                 ),
                 status_code=r.status_code,
             )
+        invalidate_go2rtc_streams_cache(request.app)
         return JSONResponse(
             content={"success": True, "message": "Stream deleted successfully"}
         )

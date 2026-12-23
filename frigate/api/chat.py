@@ -2,11 +2,14 @@
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import operator
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from datetime import datetime
 from functools import reduce
 from typing import Any, Literal
@@ -69,6 +72,32 @@ from frigate.util.file import get_event_thumbnail_bytes, load_event_snapshot_ima
 from frigate.util.object_names import get_categorized_object_names
 
 logger = logging.getLogger(__name__)
+
+_MAX_PINNED_SYSTEM_PROMPTS = 256
+_system_prompt_lock = threading.Lock()
+_issued_system_prompts: OrderedDict[tuple[tuple[str, ...], str], None] = OrderedDict()
+
+
+def _system_prompt_digest(content: str) -> str:
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def _record_system_prompt(cameras_key: tuple[str, ...], content: str) -> None:
+    key = (cameras_key, _system_prompt_digest(content))
+    with _system_prompt_lock:
+        _issued_system_prompts[key] = None
+        _issued_system_prompts.move_to_end(key)
+        while len(_issued_system_prompts) > _MAX_PINNED_SYSTEM_PROMPTS:
+            _issued_system_prompts.popitem(last=False)
+
+
+def _is_valid_pinned_system_prompt(cameras_key: tuple[str, ...], content: str) -> bool:
+    key = (cameras_key, _system_prompt_digest(content))
+    with _system_prompt_lock:
+        if key in _issued_system_prompts:
+            _issued_system_prompts.move_to_end(key)
+            return True
+    return False
 
 router = APIRouter(tags=[Tags.chat])
 
@@ -1513,25 +1542,32 @@ async def chat_completion(
     llm_tools = strip_tool_access(tools)
     conversation = []
 
-    # Build the system message only when the client hasn't already pinned one.
-    # The first turn has no system message; we generate it (with the current
-    # timestamp) and return the whole chain so the client persists it. Later
-    # turns send it back verbatim, freezing the timestamp so the prompt prefix
-    # stays byte-identical and the model server's prompt cache keeps hitting.
-    if not body.messages or body.messages[0].role != "system":
-        conversation.append(
-            {
-                "role": "system",
-                "content": build_chat_system_prompt(
-                    config=config,
-                    allowed_cameras=allowed_cameras,
-                    semantic_search_enabled=semantic_search_enabled,
-                    attribute_classifications=attribute_classifications,
-                ),
-            }
+    # Only reuse a client-supplied leading system message if this server
+    # issued it for the caller's exact allowed_cameras scope (preserving
+    # prompt-cache hits without allowing arbitrary system prompt injection).
+    cameras_key = tuple(sorted(allowed_cameras))
+    pinned_system = (
+        body.messages[0].content
+        if body.messages and body.messages[0].role == "system"
+        else None
+    )
+    if pinned_system is not None and _is_valid_pinned_system_prompt(
+        cameras_key, pinned_system
+    ):
+        conversation.append({"role": "system", "content": pinned_system})
+        remaining_messages = body.messages[1:]
+    else:
+        server_system_prompt = build_chat_system_prompt(
+            config=config,
+            allowed_cameras=allowed_cameras,
+            semantic_search_enabled=semantic_search_enabled,
+            attribute_classifications=attribute_classifications,
         )
+        _record_system_prompt(cameras_key, server_system_prompt)
+        conversation.append({"role": "system", "content": server_system_prompt})
+        remaining_messages = [m for m in body.messages if m.role != "system"]
 
-    for msg in body.messages:
+    for msg in remaining_messages:
         msg_dict = {
             "role": msg.role,
             "content": msg.content,

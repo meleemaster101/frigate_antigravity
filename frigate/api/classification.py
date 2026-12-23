@@ -1310,6 +1310,20 @@ async def generate_object_examples(request: Request, body: GenerateObjectExample
     )
 
 
+RESERVED_CLIPS_SUBDIRS = frozenset(
+    {
+        "faces",
+        "review",
+        "thumbs",
+        "previews",
+        "triggers",
+        "export",
+        "genai-requests",
+        "preview_restart_cache",
+    }
+)
+
+
 @router.delete(
     "/classification/{name}",
     response_model=GenericResponse,
@@ -1322,7 +1336,11 @@ async def generate_object_examples(request: Request, body: GenerateObjectExample
 def delete_classification_model(request: Request, name: str):
     # This endpoint intentionally accepts models that are not in the config, so
     # there is no allow list to fall back on. Both paths below are recursive
-    # deletes, so an unusable name has to be rejected outright.
+    # deletes, so unusable or reserved names must be rejected outright.
+    sanitized_name = sanitize_path_component(name)
+    if sanitized_name is None or sanitized_name in RESERVED_CLIPS_SUBDIRS:
+        return invalid_name_response(name)
+
     data_dir = safe_join(CLIPS_DIR, name)
     model_dir = safe_join(MODEL_CACHE_DIR, name)
 

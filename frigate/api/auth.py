@@ -1,5 +1,6 @@
 """Auth apis."""
 
+import asyncio
 import base64
 import hashlib
 import ipaddress
@@ -12,6 +13,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs
 
 import requests
@@ -53,7 +55,27 @@ logger = logging.getLogger(__name__)
 # Keyed by a hashed value combining remote address + user-agent. The value is
 # an expiration timestamp (float).
 FIRST_LOAD_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
+MAX_FIRST_LOAD_SEEN = 10000
 _first_load_seen: dict[str, float] = {}
+
+_INGRESS_PATH_RE = re.compile(r"^(?:/[A-Za-z0-9_-][A-Za-z0-9._-]*)+$")
+GO2RTC_STREAMS_CACHE_TTL = 5.0
+
+
+def _sanitize_ingress_path(raw: str) -> str:
+    """Return a validated relative ingress path without trailing slash, or empty string."""
+    candidate = raw.rstrip("/")
+    if not candidate:
+        return ""
+    if _INGRESS_PATH_RE.fullmatch(candidate):
+        return candidate
+    return ""
+
+
+def invalidate_go2rtc_streams_cache(app: Any) -> None:
+    """Drop the cached go2rtc stream list after admin stream mutations."""
+    if hasattr(app, "_go2rtc_streams_cache"):
+        delattr(app, "_go2rtc_streams_cache")
 
 
 def require_admin_by_default():
@@ -558,13 +580,13 @@ def require_role(required_roles: list[str]):
         if not valid_roles:
             raise HTTPException(
                 status_code=403,
-                detail=f"No valid roles found in {roles}. Required: {', '.join(required_roles)}. Available: {', '.join(config_roles)}",
+                detail="No valid roles found.",
             )
 
         if not any(role in required_roles for role in valid_roles):
             raise HTTPException(
                 status_code=403,
-                detail=f"Role {', '.join(valid_roles)} not authorized. Required: {', '.join(required_roles)}",
+                detail="Role not authorized.",
             )
 
         return next(
@@ -739,10 +761,12 @@ def auth(request: Request):
     # the port is the boot-time snapshot rather than the live config value:
     # nginx's listeners are fixed at container start, so an in-memory config
     # change must never move the port that is trusted here
-    if (
-        int(request.headers.get("x-server-port", default=0))
-        == request.app.auth_internal_port
-    ):
+    try:
+        server_port = int(request.headers.get("x-server-port", "0"))
+    except ValueError:
+        server_port = 0
+
+    if server_port == request.app.auth_internal_port:
         # go2rtc runs the producer an unknown src describes for any caller
         deny_status = deny_response_for_go2rtc_stream(
             request.headers.get("x-original-url"), None, request
@@ -757,9 +781,8 @@ def auth(request: Request):
     fail_response = Response("", status_code=401)
 
     # ensure the proxy secret matches if configured
-    if (
-        proxy_config.auth_secret is not None
-        and request.headers.get("x-proxy-secret", "") != proxy_config.auth_secret
+    if proxy_config.auth_secret is not None and not secrets.compare_digest(
+        request.headers.get("x-proxy-secret", ""), proxy_config.auth_secret
     ):
         logger.debug("X-Proxy-Secret header does not match configured secret value")
         return fail_response
@@ -948,6 +971,9 @@ def profile(request: Request):
         _cleanup_first_load_seen()
         now = time.time()
         if cache_key not in _first_load_seen:
+            while len(_first_load_seen) >= MAX_FIRST_LOAD_SEEN:
+                oldest_key = next(iter(_first_load_seen))
+                del _first_load_seen[oldest_key]
             _first_load_seen[cache_key] = now + FIRST_LOAD_TTL_SECONDS
             logger.info(f"Anonymous user access from {remote_addr} ua={ua[:200]}")
 
@@ -962,7 +988,7 @@ def profile(request: Request):
 )
 def logout(request: Request):
     auth_config: AuthConfig = request.app.frigate_config.auth
-    base_path = request.headers.get("x-ingress-path", "").rstrip("/")
+    base_path = _sanitize_ingress_path(request.headers.get("x-ingress-path", ""))
     response = RedirectResponse(f"{base_path}/login", status_code=303)
     response.delete_cookie(auth_config.cookie_name)
     return response
@@ -1146,7 +1172,7 @@ async def update_password(
     HASH_ITERATIONS = request.app.frigate_config.auth.hash_iterations
 
     try:
-        user = User.get_by_id(username)
+        user = await asyncio.to_thread(User.get_by_id, username)
     except DoesNotExist:
         return JSONResponse(content={"message": "User not found"}, status_code=404)
 
@@ -1158,7 +1184,10 @@ async def update_password(
                 content={"message": "Current password is required"},
                 status_code=400,
             )
-        if not verify_password(body.old_password, user.password_hash):
+        password_ok = await asyncio.to_thread(
+            verify_password, body.old_password, user.password_hash
+        )
+        if not password_ok:
             return JSONResponse(
                 content={"message": "Current password is incorrect"},
                 status_code=401,
@@ -1172,14 +1201,17 @@ async def update_password(
             status_code=400,
         )
 
-    password_hash = hash_password(body.password, iterations=HASH_ITERATIONS)
-    User.update(
-        {
-            User.password_hash: password_hash,
-            User.password_changed_at: datetime.now(),
-        }
-    ).where(User.username == username).execute()
-    refresh_user_session(request, username)
+    def _persist_password() -> None:
+        password_hash = hash_password(body.password, iterations=HASH_ITERATIONS)
+        User.update(
+            {
+                User.password_hash: password_hash,
+                User.password_changed_at: datetime.now(),
+            }
+        ).where(User.username == username).execute()
+        refresh_user_session(request, username)
+
+    await asyncio.to_thread(_persist_password)
 
     response = JSONResponse(content={"success": True})
 
@@ -1276,7 +1308,7 @@ async def require_camera_access(
     )
     raise HTTPException(
         status_code=403,
-        detail=f"Access denied to camera '{camera_name}'. Allowed: {allowed_cameras}",
+        detail="Access denied to camera.",
     )
 
 
@@ -1315,6 +1347,11 @@ def _is_existing_go2rtc_stream(request: Request, stream_name: str) -> bool:
     if stream_name in config_streams:
         return True
 
+    now = time.monotonic()
+    cached = getattr(request.app, "_go2rtc_streams_cache", None)
+    if cached is not None and cached[0] > now:
+        return stream_name in cached[1]
+
     # streams added at runtime through PUT /go2rtc/streams only exist in go2rtc
     try:
         r = requests.get("http://127.0.0.1:1984/api/streams", timeout=2)
@@ -1326,9 +1363,12 @@ def _is_existing_go2rtc_stream(request: Request, stream_name: str) -> bool:
         return False
 
     try:
-        return stream_name in r.json()
-    except ValueError:
+        streams = frozenset(r.json().keys())
+    except (ValueError, AttributeError):
         return False
+
+    request.app._go2rtc_streams_cache = (now + GO2RTC_STREAMS_CACHE_TTL, streams)
+    return stream_name in streams
 
 
 # nginx proxies these paths straight to go2rtc with authentication-only checks
@@ -1461,7 +1501,7 @@ async def require_go2rtc_stream_access(
 
     raise HTTPException(
         status_code=403,
-        detail=f"Access denied to camera '{stream_name}'. Allowed: {allowed_cameras}",
+        detail="Access denied to camera.",
     )
 
 
