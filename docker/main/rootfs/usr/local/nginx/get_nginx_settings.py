@@ -41,27 +41,32 @@ ipv6_config.setdefault("enabled", False)
 listen_config: dict[str, Any] = networking_config.get("listen", {})
 
 # Frigate's own validation runs elsewhere, and a bad value here must not stop nginx
-# from serving the safe-mode UI. Valid values are kept so a fallback never widens
-# the unauthenticated internal listener beyond the configured address.
-for key, default in (("internal", 5000), ("external", 8971)):
-    try:
-        value, port = parse_listen_address(listen_config.get(key, default))
-    except ValueError:
-        print(
-            f"[WARN] Invalid networking.listen.{key}, using {default}",
-            file=sys.stderr,
-        )
-        value, port = default, default
-
-    listen_config[key] = value
-    listen_config[f"{key}_port"] = port
-    listen_config[f"{key}_ipv6"] = (
-        ipv6_listen_address(value, port) if ipv6_config["enabled"] else None
-    )
-
-if listen_config["internal_port"] == listen_config["external_port"]:
+# from serving the safe-mode UI.
+if "internal" in listen_config:
     print(
-        "[ERROR] networking.listen.internal and external share a port",
+        "[WARN] networking.listen.internal is ignored because the unauthenticated port 5000 endpoint has been removed",
+        file=sys.stderr,
+    )
+    listen_config.pop("internal", None)
+
+try:
+    value, port = parse_listen_address(listen_config.get("external", 8971))
+except ValueError:
+    print(
+        "[WARN] Invalid networking.listen.external, using 8971",
+        file=sys.stderr,
+    )
+    value, port = 8971, 8971
+
+listen_config["external"] = value
+listen_config["external_port"] = port
+listen_config["external_ipv6"] = (
+    ipv6_listen_address(value, port) if ipv6_config["enabled"] else None
+)
+
+if listen_config["external_port"] == 5003:
+    print(
+        "[ERROR] networking.listen.external cannot use reserved internal VOD port 5003",
         file=sys.stderr,
     )
     sys.exit(1)

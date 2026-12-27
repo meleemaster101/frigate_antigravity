@@ -306,7 +306,6 @@ def _make_exporter(spans: list, codecs: set) -> RecordingExporter:
     exporter = RecordingExporter.__new__(RecordingExporter)
     exporter.config = MagicMock()
     exporter.config.ffmpeg.ffmpeg_path = "ffmpeg"
-    exporter.config.networking.listen.internal = 5000
     exporter.config.cameras = {"front": MagicMock()}
     exporter.export_id = "front_abc123"
     exporter.camera = "front"
@@ -427,7 +426,7 @@ class TestStageRunCommand(unittest.TestCase):
         cmd = exporter._stage_run_command(self._run(), "/tmp/s.mp4", None, False)
 
         self.assertIn(
-            "http://127.0.0.1:5000/vod/front/sub/start/1020.0/end/1040.0/index.m3u8",
+            "http://127.0.0.1:5003/vod/front/sub/start/1020.0/end/1040.0/index.m3u8",
             cmd,
         )
 

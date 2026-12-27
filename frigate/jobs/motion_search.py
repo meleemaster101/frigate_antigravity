@@ -17,7 +17,7 @@ import numpy as np
 
 from frigate.comms.inter_process import InterProcessRequestor
 from frigate.config import FrigateConfig
-from frigate.const import STREAM_TYPE_MAIN, UPDATE_JOB_STATE
+from frigate.const import INTERNAL_VOD_PORT, STREAM_TYPE_MAIN, UPDATE_JOB_STATE
 from frigate.jobs.job import Job
 from frigate.jobs.motion_search_batch import (
     build_segment_time_map,
@@ -330,11 +330,8 @@ def segment_passes_heatmap_gate(
 
 
 def resolve_internal_port(config: FrigateConfig) -> int:
-    """Return the unauthenticated internal nginx port for VOD requests."""
-    listen = config.networking.listen.internal
-    if isinstance(listen, str):
-        return int(listen.split(":")[-1])
-    return int(listen)
+    """Return the loopback-only nginx VOD port for internal requests."""
+    return INTERNAL_VOD_PORT
 
 
 def build_vod_url(internal_port: int, camera: str, start: float, end: float) -> str:
@@ -381,7 +378,7 @@ class MotionSearchRunner(threading.Thread):
         self.scaled: tuple[int, int] = (0, 0)
         self.scaled_mask: np.ndarray = np.zeros((0, 0), dtype=np.uint8)
         self.channels: int = 1
-        self.internal_port: int = 5000
+        self.internal_port: int = INTERNAL_VOD_PORT
         self._last_progress_broadcast: float = 0.0
 
     def run(self) -> None:

@@ -301,7 +301,7 @@ COPY --from=deps-rootfs / /
 
 RUN ldconfig
 
-EXPOSE 5000
+EXPOSE 8971
 EXPOSE 8554
 EXPOSE 8555/tcp 8555/udp
 
@@ -317,7 +317,7 @@ ENTRYPOINT ["/init"]
 CMD []
 
 HEALTHCHECK --start-period=300s --start-interval=5s --interval=15s --timeout=5s --retries=3 \
-    CMD test -f /dev/shm/.frigate-is-stopping && exit 0; curl --fail --silent --show-error http://127.0.0.1:5000/api/version || exit 1
+    CMD test -f /dev/shm/.frigate-is-stopping && exit 0; curl --fail --silent --show-error http://127.0.0.1:5001/version || exit 1
 
 # Frigate deps with Node.js and NPM for devcontainer
 FROM deps AS devcontainer

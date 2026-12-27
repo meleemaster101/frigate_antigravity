@@ -216,7 +216,7 @@ class TestHttpTotpAndSession(BaseTestHttp):
         self.minimal_config = {
             "mqtt": {"host": "mqtt"},
             "auth": {"enabled": True, "hash_iterations": 10},
-            "networking": {"listen": {"internal": 5000, "external": 8971}},
+            "networking": {"listen": {"external": 8971}},
             "cameras": {
                 "front_door": {
                     "ffmpeg": {

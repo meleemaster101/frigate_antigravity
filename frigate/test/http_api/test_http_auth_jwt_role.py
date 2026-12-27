@@ -27,7 +27,7 @@ class TestAuthJwtRole(BaseTestHttp):
         self.minimal_config = {
             "mqtt": {"host": "mqtt"},
             "auth": {"enabled": True, "roles": {"garage": ["front_door"]}},
-            "networking": {"listen": {"internal": 5000, "external": 8971}},
+            "networking": {"listen": {"external": 8971}},
             "cameras": {
                 "front_door": {
                     "ffmpeg": {

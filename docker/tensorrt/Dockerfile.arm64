@@ -54,7 +54,7 @@ COPY docker/tensorrt/detector/rootfs/ /
 ENV YOLO_MODELS=""
 
 HEALTHCHECK --start-period=600s --start-interval=5s --interval=15s --timeout=5s --retries=3 \
-    CMD curl --fail --silent --show-error http://127.0.0.1:5000/api/version || exit 1
+    CMD curl --fail --silent --show-error http://127.0.0.1:5001/version || exit 1
 
 FROM ${BASE_IMAGE} AS build-wheels
 ARG DEBIAN_FRONTEND

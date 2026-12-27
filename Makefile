@@ -49,7 +49,7 @@ push: push-boards
 		--push
 
 run: local
-	docker run --rm --publish=5000:5000 --publish=8971:8971 \
+	docker run --rm --publish=8971:8971 \
 		--volume=${PWD}/config:/config frigate:latest
 
 run_tests: local

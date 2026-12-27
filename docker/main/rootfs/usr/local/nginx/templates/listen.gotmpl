@@ -1,7 +1,3 @@
-# Internal; a wildcard address also listens on [::] when IPv6 is enabled
-listen {{ .listen.internal }};
-{{ if .listen.internal_ipv6 }}listen {{ .listen.internal_ipv6 }};{{ end }}
-
 # intended for external traffic, protected by auth
 {{ if .tls.enabled }}
     # external HTTPS

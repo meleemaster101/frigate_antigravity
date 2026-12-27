@@ -101,9 +101,6 @@ def require_admin_by_default():
     endpoints require admin access unless explicitly overridden with
     allow_public(), allow_any_authenticated(), or require_role().
 
-    Internal port always has admin role set by the /auth endpoint,
-    so this check passes automatically for internal requests.
-
     Certain paths are exempted from the global admin check because they must
     be accessible before authentication (login, auth) or they have their own
     route-level authorization dependencies that handle access control.
@@ -192,7 +189,6 @@ def require_admin_by_default():
             return
 
         # For all other paths, require admin role
-        # Internal port requests have admin role set automatically
         role = request.headers.get("remote-role")
         if role == "admin":
             return
@@ -210,7 +206,6 @@ def _is_authenticated(request: Request) -> bool:
     Helper to determine if a request is from an authenticated user.
 
     Returns True if the request has a valid authenticated user (not anonymous).
-    Internal port requests are considered anonymous despite having admin role.
     """
     username = request.headers.get("remote-user")
     return username is not None and username != "anonymous"
@@ -238,13 +233,12 @@ def allow_any_authenticated():
     Override dependency to allow any request that passed through the /auth endpoint.
 
     Allows:
-    - Port 5000 internal requests (remote-user: "anonymous", remote-role: "admin")
     - Authenticated users with JWT tokens (remote-user: username)
     - Unauthenticated requests when auth is disabled (remote-user: "viewer")
 
     Rejects:
     - Requests with no remote-user header (did not pass through /auth endpoint)
-    - External port requests with anonymous user (auth disabled, no proxy auth)
+    - Requests with anonymous user (no valid session or proxy auth)
 
     Example:
         @router.get("/authenticated-endpoint", dependencies=[Depends(allow_any_authenticated())])
@@ -253,8 +247,6 @@ def allow_any_authenticated():
     async def auth_checker(request: Request):
         # Ensure a remote-user has been set by the /auth endpoint
         username = request.headers.get("remote-user")
-
-        # Internal port requests have admin role and should be allowed
         role = request.headers.get("remote-role")
 
         if role != "admin":
@@ -818,28 +810,6 @@ def auth(request: Request):
             request.headers.get("x-forwarded-host"),
         )
         return Response("", status_code=403)
-
-    # dont require auth if the request is on the internal port
-    # this header is set by Frigate's nginx proxy, so it cant be spoofed.
-    # the port is the boot-time snapshot rather than the live config value:
-    # nginx's listeners are fixed at container start, so an in-memory config
-    # change must never move the port that is trusted here
-    try:
-        server_port = int(request.headers.get("x-server-port", "0"))
-    except ValueError:
-        server_port = 0
-
-    if server_port == request.app.auth_internal_port:
-        # go2rtc runs the producer an unknown src describes for any caller
-        deny_status = deny_response_for_go2rtc_stream(
-            request.headers.get("x-original-url"), None, request
-        )
-        if deny_status is not None:
-            return Response("", status_code=deny_status)
-
-        success_response.headers["remote-user"] = "anonymous"
-        success_response.headers["remote-role"] = "admin"
-        return success_response
 
     fail_response = Response("", status_code=401)
 

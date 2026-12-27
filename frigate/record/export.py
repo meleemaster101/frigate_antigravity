@@ -27,6 +27,7 @@ from frigate.const import (
     CLIPS_DIR,
     EXPORT_DIR,
     EXPORT_STAGING_DIR,
+    INTERNAL_VOD_PORT,
     MAX_PLAYLIST_SECONDS,
     PREVIEW_FRAME_TYPE,
     STREAM_TYPE_MAIN,
@@ -555,14 +556,8 @@ class RecordingExporter(threading.Thread):
         return pieces
 
     def _internal_port(self) -> int:
-        """The API port to fetch VOD playlists from."""
-        internal_port = self.config.networking.listen.internal
-
-        # handle case where internal port is a string with ip:port
-        if isinstance(internal_port, str):
-            return int(internal_port.split(":")[-1])
-
-        return internal_port
+        """The loopback-only VOD port to fetch playlists from."""
+        return INTERNAL_VOD_PORT
 
     def _vod_url(self, stream_type: str | None, start: float, end: float) -> str:
         """A VOD playlist URL, pinned to one stream type when given."""
