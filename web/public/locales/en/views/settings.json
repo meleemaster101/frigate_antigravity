@@ -1057,13 +1057,18 @@
         "createUser": "User {{user}} created successfully",
         "deleteUser": "User {{user}} deleted successfully",
         "updatePassword": "Password updated successfully.",
-        "roleUpdated": "Role updated for {{user}}"
+        "roleUpdated": "Role updated for {{user}}",
+        "totpEnabled": "Two-factor authentication enabled.",
+        "totpDisabled": "Two-factor authentication disabled.",
+        "totpReset": "Two-factor authentication reset for {{user}}.",
+        "totpCodesRegenerated": "Recovery codes regenerated."
       },
       "error": {
         "setPasswordFailed": "Failed to save password: {{errorMessage}}",
         "createUserFailed": "Failed to create user: {{errorMessage}}",
         "deleteUserFailed": "Failed to delete user: {{errorMessage}}",
-        "roleUpdateFailed": "Failed to update role: {{errorMessage}}"
+        "roleUpdateFailed": "Failed to update role: {{errorMessage}}",
+        "totpResetFailed": "Failed to reset 2FA: {{errorMessage}}"
       }
     },
     "table": {
@@ -1073,7 +1078,10 @@
       "noUsers": "No users found.",
       "changeRole": "Change user role",
       "password": "Reset Password",
-      "deleteUser": "Delete user"
+      "deleteUser": "Delete user",
+      "totp": "2FA",
+      "manageTotp": "Manage Two-Factor Auth",
+      "resetTotp": "Reset 2FA"
     },
     "dialog": {
       "form": {
@@ -1148,6 +1156,44 @@
           "viewerDesc": "Limited to Live dashboards, Review, Explore, and Exports only.",
           "customDesc": "Custom role with specific camera access."
         }
+      },
+      "totp": {
+        "title": "Two-Factor Authentication",
+        "desc": "Protect your account with a time-based one-time password (TOTP) authenticator app.",
+        "setupIntro": "Enter your current password to start setting up two-factor authentication.",
+        "startSetup": "Start Setup",
+        "scanQr": "Scan this QR code with your authenticator app, or enter the key manually.",
+        "manualKey": "Manual entry key",
+        "copyKey": "Copy key",
+        "keyCopied": "Setup key copied to clipboard.",
+        "verifyCode": "6-digit verification code",
+        "verifyPlaceholder": "123456",
+        "verifyAndEnable": "Verify & Enable",
+        "recoveryTitle": "Save Your Recovery Codes",
+        "recoveryWarning": "Store these one-time recovery codes in a safe place. Each code can only be used once and will not be shown again.",
+        "copyCodes": "Copy Codes",
+        "codesCopied": "Recovery codes copied to clipboard.",
+        "done": "Done",
+        "statusActive": "Enabled",
+        "recoveryRemaining_one": "Recovery code remaining: {{count}}",
+        "recoveryRemaining_other": "Recovery codes remaining: {{count}}",
+        "regenerate": "Regenerate Recovery Codes",
+        "regenerateDesc": "Enter your password and a current 6-digit code from your authenticator app to replace all existing recovery codes.",
+        "regenerateConfirm": "Regenerate Codes",
+        "disable": "Disable Two-Factor Auth",
+        "disableDesc": "Enter your password and a current 6-digit code or recovery code to disable 2FA.",
+        "disableConfirm": "Disable 2FA",
+        "codeOrRecovery": "Verification or recovery code",
+        "codeOrRecoveryPlaceholder": "123456 or XXXXX-XXXXX",
+        "errorGeneric": "Request failed. Please check your input and try again.",
+        "recoveryRemaining_one": "users.dialog.totp.recoveryRemaining",
+        "recoveryRemaining_other": "users.dialog.totp.recoveryRemaining"
+      },
+      "resetTotp": {
+        "title": "Reset Two-Factor Authentication",
+        "desc": "Disable 2FA and remove all recovery codes for this user so they can sign in with just their password.",
+        "warn": "Are you sure you want to reset 2FA for <strong>{{username}}</strong>?",
+        "confirm": "Reset 2FA"
       }
     }
   },

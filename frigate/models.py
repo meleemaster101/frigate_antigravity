@@ -158,6 +158,10 @@ class User(Model):
     password_hash = CharField(null=False, max_length=120)
     password_changed_at = DateTimeField(null=True)
     notification_tokens = JSONField()
+    totp_enabled = BooleanField(default=False)
+    totp_secret = TextField(null=True)
+    totp_recovery_codes = JSONField(null=True)
+    totp_last_step = IntegerField(null=True)
 
     @classmethod
     def get_allowed_cameras(

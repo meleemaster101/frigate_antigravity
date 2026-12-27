@@ -131,7 +131,7 @@ paths:
       description: |-
         **Access:** Public — no authentication required.
 
-        Authenticates a user with username and password. Returns a JWT token as a secure HTTP-only cookie that can be used for subsequent API requests. The JWT token can also be retrieved from the response and used as a Bearer token in the Authorization header.
+        Authenticates a user with username and password (and optional TOTP/recovery code when 2FA is enabled). Returns a JWT token as a secure HTTP-only cookie that can be used for subsequent API requests. The JWT token can also be retrieved from the response and used as a Bearer token in the Authorization header.
 
         Example using Bearer token:
         ```
@@ -166,7 +166,7 @@ paths:
       description: |-
         **Access:** Admin role required.
 
-        Returns a list of all users with their usernames and roles. Requires admin role. Each user object contains the username and assigned role.
+        Returns a list of all users with their usernames, roles, and 2FA status. Requires admin role. Each user object contains the username, assigned role, and totp_enabled flag.
       operationId: get_users_users_get
       responses:
         '200':
@@ -315,6 +315,191 @@ paths:
       security:
         - frigateAdminAuth: []
       x-required-role: admin
+  /users/{username}/totp:
+    get:
+      tags:
+        - Auth
+      summary: Get user TOTP 2FA status
+      description: |-
+        **Access:** Any authenticated user.
+
+        Returns whether TOTP 2FA is enabled for the user and how many unused recovery codes remain. Users can only query their own status unless they have admin role.
+      operationId: get_totp_status_users__username__totp_get
+      parameters:
+        - name: username
+          in: path
+          required: true
+          schema:
+            type: string
+            title: Username
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      security:
+        - frigateUserAuth: []
+      x-required-role: any
+  /users/{username}/totp/setup:
+    post:
+      tags:
+        - Auth
+      summary: Begin TOTP 2FA setup
+      description: |-
+        **Access:** Any authenticated user.
+
+        Verifies the user's current password and generates a pending TOTP secret and otpauth URI for authenticator app enrollment. Users can only configure 2FA for their own account.
+      operationId: setup_totp_users__username__totp_setup_post
+      parameters:
+        - name: username
+          in: path
+          required: true
+          schema:
+            type: string
+            title: Username
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AppPostTotpSetupBody'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      security:
+        - frigateUserAuth: []
+      x-required-role: any
+  /users/{username}/totp/enable:
+    post:
+      tags:
+        - Auth
+      summary: Confirm and enable TOTP 2FA
+      description: |-
+        **Access:** Any authenticated user.
+
+        Verifies a 6-digit TOTP code against the pending setup secret, activates 2FA, and returns one-time recovery codes.
+      operationId: enable_totp_users__username__totp_enable_post
+      parameters:
+        - name: username
+          in: path
+          required: true
+          schema:
+            type: string
+            title: Username
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AppPostTotpEnableBody'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      security:
+        - frigateUserAuth: []
+      x-required-role: any
+  /users/{username}/totp/disable:
+    post:
+      tags:
+        - Auth
+      summary: Disable TOTP 2FA
+      description: |-
+        **Access:** Any authenticated user.
+
+        Disables TOTP 2FA for a user. Self-disable requires the user's current password and a valid TOTP or recovery code. Admins may reset another user's 2FA without those credentials.
+      operationId: disable_totp_users__username__totp_disable_post
+      parameters:
+        - name: username
+          in: path
+          required: true
+          schema:
+            type: string
+            title: Username
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AppPostTotpDisableBody'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      security:
+        - frigateUserAuth: []
+      x-required-role: any
+  /users/{username}/totp/recovery-codes:
+    post:
+      tags:
+        - Auth
+      summary: Regenerate TOTP recovery codes
+      description: |-
+        **Access:** Any authenticated user.
+
+        Replaces the user's unused recovery codes with a new set of 8 one-time codes after verifying the user's password and a current TOTP code.
+      operationId: 
+        regenerate_totp_recovery_codes_users__username__totp_recovery_codes_post
+      parameters:
+        - name: username
+          in: path
+          required: true
+          schema:
+            type: string
+            title: Username
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AppPostTotpRegenerateBody'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      security:
+        - frigateUserAuth: []
+      x-required-role: any
   /go2rtc/streams:
     get:
       tags:
@@ -6728,6 +6913,8 @@ paths:
           required: false
           schema:
             type: integer
+            maximum: 300
+            minimum: 0
             description: Padding to apply to clip.
             default: 0
             title: Padding
@@ -6766,6 +6953,8 @@ paths:
           required: false
           schema:
             type: integer
+            maximum: 300
+            minimum: 0
             description: Padding to apply to clip.
             default: 0
             title: Padding
@@ -7776,16 +7965,72 @@ components:
     AppPostLoginBody:
       properties:
         user:
-          type: string
+          anyOf:
+            - type: string
+            - type: 'null'
           title: User
+        password:
+          anyOf:
+            - type: string
+            - type: 'null'
+          title: Password
+        totp_code:
+          anyOf:
+            - type: string
+            - type: 'null'
+          title: Totp Code
+        totp_challenge:
+          anyOf:
+            - type: string
+            - type: 'null'
+          title: Totp Challenge
+      type: object
+      title: AppPostLoginBody
+    AppPostTotpDisableBody:
+      properties:
+        password:
+          anyOf:
+            - type: string
+            - type: 'null'
+          title: Password
+        code:
+          anyOf:
+            - type: string
+            - type: 'null'
+          title: Code
+      type: object
+      title: AppPostTotpDisableBody
+    AppPostTotpEnableBody:
+      properties:
+        code:
+          type: string
+          title: Code
+      type: object
+      required:
+        - code
+      title: AppPostTotpEnableBody
+    AppPostTotpRegenerateBody:
+      properties:
+        password:
+          type: string
+          title: Password
+        code:
+          type: string
+          title: Code
+      type: object
+      required:
+        - password
+        - code
+      title: AppPostTotpRegenerateBody
+    AppPostTotpSetupBody:
+      properties:
         password:
           type: string
           title: Password
       type: object
       required:
-        - user
         - password
-      title: AppPostLoginBody
+      title: AppPostTotpSetupBody
     AppPostUsersBody:
       properties:
         username:

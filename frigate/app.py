@@ -643,12 +643,17 @@ class FrigateApp:
                     password_hash=password_hash,
                     password_changed_at=datetime.datetime.now(),
                     notification_tokens=[],
+                    totp_enabled=False,
+                    totp_secret=None,
+                    totp_recovery_codes=None,
+                    totp_last_step=None,
                 ).execute()
 
                 logger.info("********************************************************")
                 logger.info("********************************************************")
                 logger.info("***    Reset admin password set in the config.       ***")
                 logger.info(f"***    Password: {password}   ***")
+                logger.info("***    Admin 2FA (if enabled) has been reset.        ***")
                 logger.info("********************************************************")
                 logger.info("********************************************************")
         else:

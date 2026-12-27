@@ -1,0 +1,318 @@
+"""TOTP two-factor authentication helpers (RFC 6238 / RFC 4226)."""
+
+import base64
+import hashlib
+import hmac
+import logging
+import os
+import re
+import secrets
+import struct
+import threading
+import time
+from urllib.parse import quote
+
+from cryptography.fernet import Fernet, InvalidToken
+
+from frigate.const import (
+    CONFIG_DIR,
+    PASSWORD_HASH_ALGORITHM,
+    TOTP_ENCRYPTION_KEY_ENV_VAR,
+)
+
+logger = logging.getLogger(__name__)
+
+TOTP_PERIOD = 30
+TOTP_DIGITS = 6
+TOTP_WINDOW = 1
+TOTP_ISSUER = "Frigate"
+TOTP_ENCRYPTED_PREFIX = "enc1:"
+
+RECOVERY_CODE_COUNT = 8
+RECOVERY_CODE_ITERATIONS = 100_000
+RECOVERY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+TOTP_MAX_ATTEMPTS = 5
+TOTP_LOCKOUT_WINDOW_S = 300
+MAX_TRACKED_TOTP_USERS = 1000
+
+
+def generate_totp_secret() -> str:
+    """Generate a random 160-bit Base32 TOTP shared secret."""
+    return base64.b32encode(secrets.token_bytes(20)).decode("ascii")
+
+
+def build_otpauth_uri(username: str, secret: str, issuer: str = TOTP_ISSUER) -> str:
+    """Build an otpauth:// URI suitable for authenticator app QR codes."""
+    encoded_issuer = quote(issuer, safe="")
+    encoded_user = quote(username, safe="")
+    return (
+        f"otpauth://totp/{encoded_issuer}:{encoded_user}"
+        f"?secret={secret}&issuer={encoded_issuer}"
+        f"&algorithm=SHA1&digits={TOTP_DIGITS}&period={TOTP_PERIOD}"
+    )
+
+
+def _decode_base32_secret(secret: str) -> bytes:
+    normalized = secret.strip().replace(" ", "").upper()
+    padding = (-len(normalized)) % 8
+    return base64.b32decode(normalized + ("=" * padding), casefold=True)
+
+
+def _hotp(secret_bytes: bytes, counter: int, digits: int = TOTP_DIGITS) -> str:
+    counter_bytes = struct.pack(">Q", counter)
+    digest = hmac.new(secret_bytes, counter_bytes, hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code_int = struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF
+    return str(code_int % (10**digits)).zfill(digits)
+
+
+def generate_totp_code(secret: str, timestamp: float | None = None) -> str:
+    """Generate the 6-digit RFC 6238 TOTP code for the given timestamp."""
+    ts = time.time() if timestamp is None else timestamp
+    step = int(ts // TOTP_PERIOD)
+    return _hotp(_decode_base32_secret(secret), step, TOTP_DIGITS)
+
+
+def verify_totp_code(
+    secret: str,
+    code: str,
+    *,
+    last_step: int | None = None,
+    timestamp: float | None = None,
+    window: int = TOTP_WINDOW,
+) -> int | None:
+    """Verify a TOTP code within ±window steps with replay protection.
+
+    Returns the matched time step integer on success, or None otherwise.
+    """
+    cleaned = re.sub(r"[\s-]", "", code or "")
+    if len(cleaned) != TOTP_DIGITS or not cleaned.isdigit():
+        return None
+
+    try:
+        secret_bytes = _decode_base32_secret(secret)
+    except Exception:
+        return None
+
+    ts = time.time() if timestamp is None else timestamp
+    current_step = int(ts // TOTP_PERIOD)
+
+    for offset in range(-window, window + 1):
+        step = current_step + offset
+        if step < 0:
+            continue
+        if last_step is not None and step <= last_step:
+            continue
+        expected = _hotp(secret_bytes, step, TOTP_DIGITS)
+        if secrets.compare_digest(expected, cleaned):
+            return step
+
+    return None
+
+
+def _derive_fernet_key(raw: str) -> bytes:
+    return base64.urlsafe_b64encode(hashlib.sha256(raw.encode("utf-8")).digest())
+
+
+def _load_or_create_totp_key() -> bytes | None:
+    """Load a dedicated Fernet key for encrypting TOTP secrets at rest.
+
+    Kept strictly separate from JWT_SECRET so rotating the JWT secret never
+    breaks enrolled 2FA devices. Never generates an ephemeral key on failure.
+    """
+    raw_env = os.environ.get(TOTP_ENCRYPTION_KEY_ENV_VAR)
+    if raw_env:
+        return _derive_fernet_key(raw_env.strip())
+
+    secret_file = os.path.join("/run/secrets", TOTP_ENCRYPTION_KEY_ENV_VAR)
+    if os.path.isfile(secret_file):
+        try:
+            with open(secret_file) as f:
+                raw_secret = f.read().strip()
+            if raw_secret:
+                return _derive_fernet_key(raw_secret)
+        except OSError:
+            logger.warning("Unable to read TOTP encryption key from %s", secret_file)
+
+    key_file = os.path.join(CONFIG_DIR, ".totp_key")
+    if os.path.isfile(key_file):
+        try:
+            with open(key_file, "rb") as f:
+                key = f.read().strip()
+            if key:
+                return key
+        except OSError:
+            logger.warning("Unable to read TOTP encryption key from %s", key_file)
+            return None
+
+    new_key = Fernet.generate_key()
+    try:
+        fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(new_key)
+        return new_key
+    except FileExistsError:
+        try:
+            with open(key_file, "rb") as f:
+                key = f.read().strip()
+            return key or None
+        except OSError:
+            logger.warning(
+                "Unable to read existing TOTP encryption key at %s", key_file
+            )
+            return None
+    except OSError:
+        logger.warning(
+            "Unable to write TOTP encryption key to %s; storing TOTP secret without at-rest encryption.",
+            key_file,
+        )
+        return None
+
+
+def encrypt_totp_secret(secret: str) -> str:
+    """Encrypt a TOTP secret with the dedicated Fernet key if available."""
+    key = _load_or_create_totp_key()
+    if key is None:
+        return secret
+    token = Fernet(key).encrypt(secret.encode("ascii")).decode("ascii")
+    return f"{TOTP_ENCRYPTED_PREFIX}{token}"
+
+
+def decrypt_totp_secret(stored: str) -> str:
+    """Decrypt a stored TOTP secret, supporting legacy/unencrypted values."""
+    if not stored.startswith(TOTP_ENCRYPTED_PREFIX):
+        return stored
+
+    key = _load_or_create_totp_key()
+    if key is None:
+        raise ValueError("TOTP encryption key is unavailable")
+
+    payload = stored[len(TOTP_ENCRYPTED_PREFIX) :].encode("ascii")
+    try:
+        return Fernet(key).decrypt(payload).decode("ascii")
+    except InvalidToken as exc:
+        raise ValueError("Failed to decrypt TOTP secret") from exc
+
+
+def _normalize_recovery_code(code: str) -> str:
+    return re.sub(r"[\s-]", "", code or "").upper()
+
+
+def _hash_recovery_code(
+    normalized_code: str,
+    salt: str | None = None,
+    iterations: int = RECOVERY_CODE_ITERATIONS,
+) -> str:
+    if salt is None:
+        salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256",
+        normalized_code.encode("utf-8"),
+        salt.encode("utf-8"),
+        iterations,
+    )
+    b64_hash = base64.b64encode(digest).decode("ascii").strip()
+    return f"{PASSWORD_HASH_ALGORITHM}${iterations}${salt}${b64_hash}"
+
+
+def _verify_recovery_code_hash(normalized_code: str, stored_hash: str) -> bool:
+    if (stored_hash or "").count("$") != 3:
+        return False
+    algorithm, iterations_str, salt, _ = stored_hash.split("$", 3)
+    if algorithm != PASSWORD_HASH_ALGORITHM:
+        return False
+    try:
+        iterations = int(iterations_str)
+    except ValueError:
+        return False
+    candidate = _hash_recovery_code(normalized_code, salt, iterations)
+    return secrets.compare_digest(stored_hash, candidate)
+
+
+def generate_recovery_codes(
+    count: int = RECOVERY_CODE_COUNT,
+) -> tuple[list[str], list[str]]:
+    """Generate one-time recovery codes and their PBKDF2-SHA256 hashes."""
+    plaintext_codes: list[str] = []
+    hashed_codes: list[str] = []
+    for _ in range(count):
+        raw = "".join(secrets.choice(RECOVERY_ALPHABET) for _ in range(10))
+        formatted = f"{raw[:5]}-{raw[5:]}"
+        plaintext_codes.append(formatted)
+        hashed_codes.append(_hash_recovery_code(raw))
+    return plaintext_codes, hashed_codes
+
+
+def consume_recovery_code(
+    code: str, stored_hashes: list[str] | None
+) -> tuple[bool, list[str]]:
+    """Verify and consume a single-use recovery code.
+
+    Returns (matched, remaining_hashes).
+    """
+    hashes = list(stored_hashes or [])
+    normalized = _normalize_recovery_code(code)
+    if len(normalized) != 10 or not hashes:
+        return False, hashes
+
+    matched_index: int | None = None
+    for idx, stored_hash in enumerate(hashes):
+        if (
+            _verify_recovery_code_hash(normalized, stored_hash)
+            and matched_index is None
+        ):
+            matched_index = idx
+
+    if matched_index is None:
+        return False, hashes
+
+    remaining = [h for idx, h in enumerate(hashes) if idx != matched_index]
+    return True, remaining
+
+
+class TotpAttemptTracker:
+    """Thread-safe per-user sliding window tracker for failed 2FA attempts."""
+
+    def __init__(
+        self,
+        max_attempts: int = TOTP_MAX_ATTEMPTS,
+        window_seconds: int = TOTP_LOCKOUT_WINDOW_S,
+        max_users: int = MAX_TRACKED_TOTP_USERS,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._max_attempts = max_attempts
+        self._window_seconds = window_seconds
+        self._max_users = max_users
+        self._attempts: dict[str, list[float]] = {}
+
+    def _prune(self, username: str, now: float) -> list[float]:
+        cutoff = now - self._window_seconds
+        recent = [ts for ts in self._attempts.get(username, []) if ts > cutoff]
+        if recent:
+            self._attempts[username] = recent
+        else:
+            self._attempts.pop(username, None)
+        return recent
+
+    def is_locked(self, username: str, now: float | None = None) -> bool:
+        ts = time.time() if now is None else now
+        with self._lock:
+            return len(self._prune(username, ts)) >= self._max_attempts
+
+    def record_failure(self, username: str, now: float | None = None) -> None:
+        ts = time.time() if now is None else now
+        with self._lock:
+            recent = self._prune(username, ts)
+            if (
+                username not in self._attempts
+                and len(self._attempts) >= self._max_users
+            ):
+                oldest = next(iter(self._attempts))
+                del self._attempts[oldest]
+            recent.append(ts)
+            self._attempts[username] = recent
+
+    def reset(self, username: str) -> None:
+        with self._lock:
+            self._attempts.pop(username, None)

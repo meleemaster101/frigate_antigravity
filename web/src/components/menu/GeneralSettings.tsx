@@ -12,6 +12,7 @@ import {
   LuScanFace,
   LuRotateCw,
   LuSettings,
+  LuShieldCheck,
   LuSun,
   LuSunMoon,
 } from "react-icons/lu";
@@ -68,6 +69,7 @@ import RestartDialog from "../overlay/dialog/RestartDialog";
 import { useLanguage } from "@/context/language-provider";
 import { useIsAdmin } from "@/hooks/use-is-admin";
 import SetPasswordDialog from "../overlay/SetPasswordDialog";
+import TotpDialog from "../overlay/TotpDialog";
 import { toast } from "sonner";
 import axios from "axios";
 import { FrigateConfig } from "@/types/frigateConfig";
@@ -91,7 +93,7 @@ export default function GeneralSettings({
 }: GeneralSettingsProps) {
   const { t } = useTranslation(["common", "views/settings"]);
   const { getLocaleDocUrl } = useDocDomain();
-  const { data: profile } = useSWR("profile");
+  const { data: profile, mutate: mutateProfile } = useSWR("profile");
   const { data: config } = useSWR<FrigateConfig>("config");
   const { data: profilesData, mutate: updateProfiles } =
     useSWR<ProfilesApiResponse>("profiles");
@@ -167,6 +169,7 @@ export default function GeneralSettings({
   const { theme, colorScheme, setTheme, setColorScheme } = useTheme();
   const [restartDialogOpen, setRestartDialogOpen] = useState(false);
   const [passwordDialogOpen, setPasswordDialogOpen] = useState(false);
+  const [totpDialogOpen, setTotpDialogOpen] = useState(false);
   const { send: sendRestart } = useRestart();
 
   const isAdmin = useIsAdmin();
@@ -292,20 +295,40 @@ export default function GeneralSettings({
                 {config?.auth?.enabled !== false &&
                   profile?.username &&
                   profile.username !== "anonymous" && (
-                    <MenuItem
-                      className={
-                        isDesktop
-                          ? "cursor-pointer"
-                          : "flex items-center p-2 text-sm"
-                      }
-                      aria-label={t("menu.user.setPassword", { ns: "common" })}
-                      onClick={() => setPasswordDialogOpen(true)}
-                    >
-                      <LuSquarePen className="mr-2 size-4" />
-                      <span>
-                        {t("menu.user.setPassword", { ns: "common" })}
-                      </span>
-                    </MenuItem>
+                    <>
+                      <MenuItem
+                        className={
+                          isDesktop
+                            ? "cursor-pointer"
+                            : "flex items-center p-2 text-sm"
+                        }
+                        aria-label={t("menu.user.setPassword", {
+                          ns: "common",
+                        })}
+                        onClick={() => setPasswordDialogOpen(true)}
+                      >
+                        <LuSquarePen className="mr-2 size-4" />
+                        <span>
+                          {t("menu.user.setPassword", { ns: "common" })}
+                        </span>
+                      </MenuItem>
+                      <MenuItem
+                        className={
+                          isDesktop
+                            ? "cursor-pointer"
+                            : "flex items-center p-2 text-sm"
+                        }
+                        aria-label={t("menu.user.twoFactorAuth", {
+                          ns: "common",
+                        })}
+                        onClick={() => setTotpDialogOpen(true)}
+                      >
+                        <LuShieldCheck className="mr-2 size-4" />
+                        <span>
+                          {t("menu.user.twoFactorAuth", { ns: "common" })}
+                        </span>
+                      </MenuItem>
+                    </>
                   )}
                 <MenuItem
                   className={
@@ -808,6 +831,12 @@ export default function GeneralSettings({
         initialError={passwordError}
         username={profile?.username}
         isLoading={isPasswordLoading}
+      />
+      <TotpDialog
+        show={totpDialogOpen}
+        username={profile?.username}
+        onClose={() => setTotpDialogOpen(false)}
+        onStatusChange={() => mutateProfile()}
       />
     </>
   );

@@ -30,13 +30,13 @@ class AuthConfig(FrigateBaseModel):
         description="Always set the secure flag on the auth cookie. Frigate sets it automatically when serving TLS; enable this when a reverse proxy terminates TLS in front of Frigate. A proxy that connects to the TLS port must serve Frigate to browsers over HTTPS.",
     )
     session_length: int = Field(
-        default=86400,
+        default=2592000,
         title="Session length",
         description="Session duration in seconds for JWT-based sessions.",
         ge=60,
     )
     refresh_time: int = Field(
-        default=1800,
+        default=1296000,
         title="Session refresh window",
         description="When a session is within this many seconds of expiring, refresh it back to full length.",
         ge=30,
@@ -113,5 +113,11 @@ class AuthConfig(FrigateBaseModel):
         # Ensure admin and viewer are never overridden
         self.roles["admin"] = []
         self.roles["viewer"] = []
+
+        if (
+            "refresh_time" not in self.model_fields_set
+            and self.refresh_time >= self.session_length
+        ):
+            self.refresh_time = max(30, self.session_length // 2)
 
         return self

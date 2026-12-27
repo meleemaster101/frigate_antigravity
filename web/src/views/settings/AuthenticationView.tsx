@@ -13,7 +13,24 @@ import DeleteUserDialog from "@/components/overlay/DeleteUserDialog";
 import { HiTrash } from "react-icons/hi";
 import { FaUserEdit } from "react-icons/fa";
 
-import { LuPencil, LuPlus, LuShield, LuUserCog } from "react-icons/lu";
+import {
+  LuPencil,
+  LuPlus,
+  LuShield,
+  LuShieldCheck,
+  LuShieldOff,
+  LuUserCog,
+} from "react-icons/lu";
+import TotpDialog from "@/components/overlay/TotpDialog";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Trans } from "react-i18next";
 import {
   Table,
   TableBody,
@@ -48,8 +65,11 @@ export default function AuthenticationView({
   const { data: config, mutate: updateConfig } =
     useSWR<FrigateConfig>("config");
   const { data: users, mutate: mutateUsers } = useSWR<User[]>("users");
+  const { data: profile, mutate: mutateProfile } = useSWR("profile");
 
   const [showSetPassword, setShowSetPassword] = useState(false);
+  const [showTotpDialog, setShowTotpDialog] = useState(false);
+  const [showResetTotp, setShowResetTotp] = useState(false);
   const [showCreate, setShowCreate] = useState(false);
   const [showDelete, setShowDelete] = useState(false);
   const [showRoleChange, setShowRoleChange] = useState(false);
@@ -196,6 +216,41 @@ export default function AuthenticationView({
         );
       });
   };
+
+  const onResetTotp = useCallback(
+    (user: string) => {
+      axios
+        .post(`users/${encodeURIComponent(user)}/totp/disable`, {})
+        .then((response) => {
+          if (response.status === 200) {
+            setShowResetTotp(false);
+            mutateUsers(
+              (users) =>
+                users?.map((u) =>
+                  u.username === user ? { ...u, totp_enabled: false } : u,
+                ),
+              false,
+            );
+            toast.success(t("users.toast.success.totpReset", { user }), {
+              position: "top-center",
+            });
+          }
+        })
+        .catch((error) => {
+          const errorMessage =
+            error.response?.data?.message ||
+            error.response?.data?.detail ||
+            "Unknown error";
+          toast.error(
+            t("users.toast.error.totpResetFailed", { errorMessage }),
+            {
+              position: "top-center",
+            },
+          );
+        });
+    },
+    [t, mutateUsers],
+  );
 
   type ConfigSetBody = {
     requires_restart: number;
@@ -467,20 +522,27 @@ export default function AuthenticationView({
                         </div>
                       </TableCell>
                       <TableCell>
-                        <Badge
-                          variant={
-                            user.role === "admin" ? "default" : "outline"
-                          }
-                          className={
-                            user.role === "admin"
-                              ? "bg-primary/20 text-primary hover:bg-primary/30"
-                              : ""
-                          }
-                        >
-                          {t("role." + (user.role || "viewer"), {
-                            ns: "common",
-                          })}
-                        </Badge>
+                        <div className="flex items-center gap-2">
+                          <Badge
+                            variant={
+                              user.role === "admin" ? "default" : "outline"
+                            }
+                            className={
+                              user.role === "admin"
+                                ? "bg-primary/20 text-primary hover:bg-primary/30"
+                                : ""
+                            }
+                          >
+                            {t("role." + (user.role || "viewer"), {
+                              ns: "common",
+                            })}
+                          </Badge>
+                          {user.totp_enabled && (
+                            <Badge variant="outline" className="text-xs">
+                              {t("users.table.totp")}
+                            </Badge>
+                          )}
+                        </div>
                       </TableCell>
                       <TableCell className="text-right">
                         <TooltipProvider>
@@ -511,6 +573,57 @@ export default function AuthenticationView({
                                 </TooltipContent>
                               </Tooltip>
                             )}
+
+                            {config.auth?.enabled !== false &&
+                              user.username === profile?.username && (
+                                <Tooltip>
+                                  <TooltipTrigger asChild>
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      className="h-8 px-2"
+                                      onClick={() => {
+                                        setSelectedUser(user.username);
+                                        setShowTotpDialog(true);
+                                      }}
+                                    >
+                                      <LuShieldCheck className="size-3.5" />
+                                      <span className="ml-1.5 hidden sm:inline-block">
+                                        {t("users.table.totp")}
+                                      </span>
+                                    </Button>
+                                  </TooltipTrigger>
+                                  <TooltipContent>
+                                    <p>{t("users.table.manageTotp")}</p>
+                                  </TooltipContent>
+                                </Tooltip>
+                              )}
+
+                            {config.auth?.enabled !== false &&
+                              user.username !== profile?.username &&
+                              user.totp_enabled && (
+                                <Tooltip>
+                                  <TooltipTrigger asChild>
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      className="h-8 px-2"
+                                      onClick={() => {
+                                        setSelectedUser(user.username);
+                                        setShowResetTotp(true);
+                                      }}
+                                    >
+                                      <LuShieldOff className="size-3.5" />
+                                      <span className="ml-1.5 hidden sm:inline-block">
+                                        {t("users.table.resetTotp")}
+                                      </span>
+                                    </Button>
+                                  </TooltipTrigger>
+                                  <TooltipContent>
+                                    <p>{t("users.table.resetTotp")}</p>
+                                  </TooltipContent>
+                                </Tooltip>
+                              )}
 
                             {config.auth?.enabled !== false && (
                               <Tooltip>
@@ -582,6 +695,67 @@ export default function AuthenticationView({
         }
         isLoading={isPasswordLoading}
       />
+      <TotpDialog
+        show={showTotpDialog}
+        username={selectedUser}
+        onClose={() => setShowTotpDialog(false)}
+        onStatusChange={(enabled) => {
+          mutateUsers(
+            (current) =>
+              current?.map((u) =>
+                u.username === selectedUser
+                  ? { ...u, totp_enabled: enabled }
+                  : u,
+              ),
+            false,
+          );
+          mutateProfile();
+        }}
+      />
+      <Dialog open={showResetTotp} onOpenChange={setShowResetTotp}>
+        <DialogContent className="sm:max-w-[425px]">
+          <DialogHeader className="flex flex-col items-center gap-2 sm:items-start">
+            <div className="space-y-1 text-center sm:text-left">
+              <DialogTitle>{t("users.dialog.resetTotp.title")}</DialogTitle>
+              <DialogDescription>
+                {t("users.dialog.resetTotp.desc")}
+              </DialogDescription>
+            </div>
+          </DialogHeader>
+          <div className="my-4 rounded-md border border-destructive/20 bg-destructive/5 p-4 text-center text-sm">
+            <p className="font-medium text-destructive">
+              <Trans
+                i18nKey="users.dialog.resetTotp.warn"
+                ns="views/settings"
+                values={{ username: selectedUser }}
+                components={{
+                  strong: <span className="font-medium" />,
+                }}
+              />
+            </p>
+          </div>
+          <DialogFooter>
+            <Button
+              aria-label={t("button.cancel", { ns: "common" })}
+              onClick={() => setShowResetTotp(false)}
+              type="button"
+            >
+              {t("button.cancel", { ns: "common" })}
+            </Button>
+            <Button
+              variant="destructive"
+              aria-label={t("users.dialog.resetTotp.confirm")}
+              onClick={() => {
+                if (selectedUser) {
+                  onResetTotp(selectedUser);
+                }
+              }}
+            >
+              {t("users.dialog.resetTotp.confirm")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <DeleteUserDialog
         show={showDelete}
         username={selectedUser ?? "this user"}

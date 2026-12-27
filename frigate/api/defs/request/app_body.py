@@ -34,8 +34,28 @@ class AppPostUsersBody(BaseModel):
 
 
 class AppPostLoginBody(BaseModel):
-    user: str
+    user: str | None = None
+    password: str | None = None
+    totp_code: str | None = None
+    totp_challenge: str | None = None
+
+
+class AppPostTotpSetupBody(BaseModel):
     password: str
+
+
+class AppPostTotpEnableBody(BaseModel):
+    code: str
+
+
+class AppPostTotpDisableBody(BaseModel):
+    password: str | None = None
+    code: str | None = None
+
+
+class AppPostTotpRegenerateBody(BaseModel):
+    password: str
+    code: str
 
 
 class AppPutRoleBody(BaseModel):

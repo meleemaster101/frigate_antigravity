@@ -70,6 +70,7 @@
     "monaco-yaml": "^5.5.1",
     "next-themes": "^0.4.6",
     "nosleep.js": "^0.12.0",
+    "qrcode.react": "^4.2.0",
     "react": "^19.3.1",
     "react-apexcharts": "^2.2.1",
     "react-day-picker": "^10.0.3",

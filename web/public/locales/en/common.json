@@ -277,7 +277,8 @@
       "current": "Current User: {{user}}",
       "anonymous": "anonymous",
       "logout": "Logout",
-      "setPassword": "Set Password"
+      "setPassword": "Set Password",
+      "twoFactorAuth": "Two-Factor Auth"
     }
   },
   "toast": {

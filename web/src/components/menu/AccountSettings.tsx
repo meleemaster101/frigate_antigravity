@@ -22,13 +22,14 @@ import {
   DrawerTrigger,
   DrawerClose,
 } from "@/components/ui/drawer";
-import { LuLogOut, LuSquarePen } from "react-icons/lu";
+import { LuLogOut, LuShieldCheck, LuSquarePen } from "react-icons/lu";
 import useSWR from "swr";
 
 import { useState } from "react";
 import axios from "axios";
 import { toast } from "sonner";
 import SetPasswordDialog from "../overlay/SetPasswordDialog";
+import TotpDialog from "../overlay/TotpDialog";
 import { useTranslation } from "react-i18next";
 
 type AccountSettingsProps = {
@@ -37,11 +38,12 @@ type AccountSettingsProps = {
 
 export default function AccountSettings({ className }: AccountSettingsProps) {
   const { t } = useTranslation(["views/settings", "common"]);
-  const { data: profile } = useSWR("profile");
+  const { data: profile, mutate: mutateProfile } = useSWR("profile");
   const { data: config } = useSWR("config");
   const logoutUrl = config?.proxy?.logout_url || `${baseUrl}api/logout`;
 
   const [passwordDialogOpen, setPasswordDialogOpen] = useState(false);
+  const [totpDialogOpen, setTotpDialogOpen] = useState(false);
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const [isPasswordLoading, setIsPasswordLoading] = useState(false);
 
@@ -129,17 +131,30 @@ export default function AccountSettings({ className }: AccountSettingsProps) {
           {config?.auth?.enabled !== false &&
             profile?.username &&
             profile.username !== "anonymous" && (
-              <MenuItem
-                className={cn(
-                  "flex w-full items-center gap-2",
-                  isDesktop ? "cursor-pointer" : "p-2 text-sm",
-                )}
-                aria-label={t("menu.user.setPassword", { ns: "common" })}
-                onClick={() => setPasswordDialogOpen(true)}
-              >
-                <LuSquarePen className="mr-2 size-4" />
-                <span>{t("menu.user.setPassword", { ns: "common" })}</span>
-              </MenuItem>
+              <>
+                <MenuItem
+                  className={cn(
+                    "flex w-full items-center gap-2",
+                    isDesktop ? "cursor-pointer" : "p-2 text-sm",
+                  )}
+                  aria-label={t("menu.user.setPassword", { ns: "common" })}
+                  onClick={() => setPasswordDialogOpen(true)}
+                >
+                  <LuSquarePen className="mr-2 size-4" />
+                  <span>{t("menu.user.setPassword", { ns: "common" })}</span>
+                </MenuItem>
+                <MenuItem
+                  className={cn(
+                    "flex w-full items-center gap-2",
+                    isDesktop ? "cursor-pointer" : "p-2 text-sm",
+                  )}
+                  aria-label={t("menu.user.twoFactorAuth", { ns: "common" })}
+                  onClick={() => setTotpDialogOpen(true)}
+                >
+                  <LuShieldCheck className="mr-2 size-4" />
+                  <span>{t("menu.user.twoFactorAuth", { ns: "common" })}</span>
+                </MenuItem>
+              </>
             )}
 
           <MenuItem
@@ -167,6 +182,12 @@ export default function AccountSettings({ className }: AccountSettingsProps) {
         initialError={passwordError}
         username={profile?.username}
         isLoading={isPasswordLoading}
+      />
+      <TotpDialog
+        show={totpDialogOpen}
+        username={profile?.username}
+        onClose={() => setTotpDialogOpen(false)}
+        onStatusChange={() => mutateProfile()}
       />
     </Container>
   );
