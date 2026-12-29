@@ -255,9 +255,7 @@ export default function Go2RtcStreamsSettingsView({
       for (const [streamName, urls] of Object.entries(liveStreams)) {
         if (urls[0]) {
           go2rtcUpdates.push(
-            axios.put(
-              `go2rtc/streams/${streamName}?src=${encodeURIComponent(urls[0])}`,
-            ),
+            axios.put(`go2rtc/streams/${streamName}`, { src: urls[0] }),
           );
         }
       }

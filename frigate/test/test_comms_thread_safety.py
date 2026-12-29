@@ -127,8 +127,10 @@ class TestSharedConfigPublisher(unittest.TestCase):
             received = 0
 
             while True:
-                topic = subscriber.socket.recv_string()
-                payload = subscriber.socket.recv_pyobj()
+                topic, payload = subscriber.check_for_update()
+                if topic is None:
+                    time.sleep(0.001)
+                    continue
 
                 if topic == "config/done":
                     break

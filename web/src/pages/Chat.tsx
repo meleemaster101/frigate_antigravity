@@ -21,6 +21,7 @@ import type {
   ToolDecision,
 } from "@/types/chat";
 import { usePersistence } from "@/hooks/use-persistence";
+import { useUserPersistence } from "@/hooks/use-user-persistence";
 import {
   getEventIdsFromToolCalls,
   getFindSimilarObjectsFromToolCalls,
@@ -73,7 +74,7 @@ export default function ChatPage() {
   >({});
   // Tools the user chose to always allow. Kept only in this browser; the
   // backend never sees the list, the client just answers for them.
-  const [alwaysAllowTools, setAlwaysAllowTools] = usePersistence<string[]>(
+  const [alwaysAllowTools, setAlwaysAllowTools] = useUserPersistence<string[]>(
     "chat-always-allow-tools",
     NO_TOOLS,
   );

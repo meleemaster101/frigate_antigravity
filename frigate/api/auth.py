@@ -19,7 +19,7 @@ from urllib.parse import parse_qs
 
 import requests
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse
 from joserfc import jwt
 from peewee import DoesNotExist
 from slowapi import Limiter
@@ -54,6 +54,7 @@ from frigate.notices import raise_notice
 from frigate.util.live_streams import is_transcode_stream_name
 from frigate.util.origin import origin_allowed
 from frigate.util.totp import (
+    ConsumedChallengeStore,
     TotpAttemptTracker,
     build_otpauth_uri,
     consume_recovery_code,
@@ -342,6 +343,11 @@ class FailedLoginTracker:
 
 failed_logins = FailedLoginTracker()
 totp_attempts = TotpAttemptTracker()
+password_attempts = TotpAttemptTracker(
+    max_attempts=10, window_seconds=300, max_users=5000
+)
+consumed_totp_challenges = ConsumedChallengeStore()
+_totp_verify_lock = threading.Lock()
 
 
 def get_remote_addr(request: Request):
@@ -516,6 +522,7 @@ def create_totp_challenge_jwt(user: str, secret, ttl: int = 300) -> str:
         {
             "sub": user,
             "purpose": "totp_challenge",
+            "jti": secrets.token_urlsafe(16),
             "exp": now + ttl,
             "iat": now,
         },
@@ -889,6 +896,13 @@ def auth(request: Request):
             logger.debug("exp not set in jwt token")
             return fail_response
 
+        revoked_tokens = getattr(request.app, "revoked_tokens", None)
+        if revoked_tokens is not None:
+            token_digest = hashlib.sha256(encoded_token.encode("utf-8")).hexdigest()
+            if revoked_tokens.is_revoked(token_digest):
+                logger.debug("jwt token was revoked")
+                return fail_response
+
         user = token.claims.get("sub")
         session = request.app.user_sessions.get(user)
         if session is None:
@@ -1030,16 +1044,42 @@ def profile(request: Request):
     return response
 
 
-@router.get(
+@router.post(
     "/logout",
     dependencies=[Depends(allow_public())],
     summary="Logout user",
-    description="Logs out the current user by clearing the session cookie. After logout, subsequent requests will require re-authentication.",
+    description="Logs out the current user by revoking the presented session token server-side and clearing the session cookie. After logout, subsequent requests will require re-authentication.",
 )
 def logout(request: Request):
     auth_config: AuthConfig = request.app.frigate_config.auth
+    revoked_tokens = getattr(request.app, "revoked_tokens", None)
+
+    encoded_token = None
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.startswith("Bearer "):
+        encoded_token = auth_header.removeprefix("Bearer ").strip()
+    elif auth_config.cookie_name in request.cookies:
+        encoded_token = request.cookies[auth_config.cookie_name]
+
+    if (
+        encoded_token
+        and revoked_tokens is not None
+        and getattr(request.app, "jwt_token", None) is not None
+    ):
+        try:
+            decoded = jwt.decode(encoded_token, request.app.jwt_token)
+            exp = int(decoded.claims.get("exp", 0))
+            if exp > 0:
+                digest = hashlib.sha256(encoded_token.encode("utf-8")).hexdigest()
+                revoked_tokens.revoke(digest, exp)
+        except Exception:
+            pass
+
     base_path = _sanitize_ingress_path(request.headers.get("x-ingress-path", ""))
-    response = RedirectResponse(f"{base_path}/login", status_code=303)
+    response = JSONResponse(
+        content={"success": True, "redirect": f"{base_path}/login"},
+        status_code=200,
+    )
     response.delete_cookie(auth_config.cookie_name)
     return response
 
@@ -1084,8 +1124,12 @@ def login(request: Request, body: AppPostLoginBody):
             auth_config.admin_first_time_login = False
         return response
 
-    def _verify_and_persist_totp(db_user: User, code: str) -> JSONResponse | None:
-        username = db_user.username
+    def _verify_and_persist_totp(
+        username: str,
+        code: str,
+        challenge_jti: str | None = None,
+        challenge_exp: int = 0,
+    ) -> JSONResponse | None:
         now = time.time()
         if totp_attempts.is_locked(username, now):
             logger.warning(
@@ -1100,33 +1144,80 @@ def login(request: Request, body: AppPostLoginBody):
                 status_code=429,
             )
 
-        valid, matched_step, remaining_codes = _verify_user_second_factor(db_user, code)
-        if not valid:
-            totp_attempts.record_failure(username, now)
-            logger.warning(
-                f"Login failed for user '{username}' (invalid 2FA code) from {remote_addr}"
-            )
-            failed_logins.record(username, now, known=True)
-            return JSONResponse(
-                content={
-                    "message": "Invalid verification code",
-                    "totp_required": True,
-                },
-                status_code=401,
-            )
+        with _totp_verify_lock:
+            try:
+                fresh_user: User = User.get_by_id(username)
+            except DoesNotExist:
+                return JSONResponse(
+                    content={"message": "Login failed"}, status_code=401
+                )
 
-        updates: dict[Any, Any] = {}
-        if matched_step is not None:
-            updates[User.totp_last_step] = matched_step
-        if remaining_codes is not None:
-            updates[User.totp_recovery_codes] = remaining_codes
-        if updates:
-            User.update(updates).where(User.username == username).execute()
+            if not fresh_user.totp_enabled or not fresh_user.totp_secret:
+                return JSONResponse(
+                    content={
+                        "message": "Verification session expired. Please sign in again."
+                    },
+                    status_code=401,
+                )
+
+            valid, matched_step, remaining_codes = _verify_user_second_factor(
+                fresh_user, code
+            )
+            if not valid:
+                totp_attempts.record_failure(username, now)
+                logger.warning(
+                    f"Login failed for user '{username}' (invalid 2FA code) from {remote_addr}"
+                )
+                failed_logins.record(username, now, known=True)
+                return JSONResponse(
+                    content={
+                        "message": "Invalid verification code",
+                        "totp_required": True,
+                    },
+                    status_code=401,
+                )
+
+            if matched_step is not None:
+                updated = (
+                    User.update({User.totp_last_step: matched_step})
+                    .where(
+                        (User.username == username)
+                        & (
+                            User.totp_last_step.is_null(True)
+                            | (User.totp_last_step < matched_step)
+                        )
+                    )
+                    .execute()
+                )
+                if updated != 1:
+                    totp_attempts.record_failure(username, now)
+                    return JSONResponse(
+                        content={
+                            "message": "Invalid verification code",
+                            "totp_required": True,
+                        },
+                        status_code=401,
+                    )
+            elif remaining_codes is not None:
+                User.update({User.totp_recovery_codes: remaining_codes}).where(
+                    User.username == username
+                ).execute()
+
+            if challenge_jti is not None:
+                if not consumed_totp_challenges.consume(
+                    challenge_jti, challenge_exp, now
+                ):
+                    return JSONResponse(
+                        content={
+                            "message": "Verification session expired. Please sign in again."
+                        },
+                        status_code=401,
+                    )
 
         totp_attempts.reset(username)
         return None
 
-    # Step 2: verify TOTP or recovery code against a short-lived challenge token
+    # Step 2: verify TOTP or recovery code against a short-lived single-use challenge token
     if body.totp_challenge:
         expired_response = JSONResponse(
             content={"message": "Verification session expired. Please sign in again."},
@@ -1135,11 +1226,14 @@ def login(request: Request, body: AppPostLoginBody):
         try:
             challenge_token = jwt.decode(body.totp_challenge, request.app.jwt_token)
             claims = challenge_token.claims
+            challenge_exp = int(claims.get("exp", 0))
+            challenge_jti = claims.get("jti")
             if (
                 claims.get("purpose") != "totp_challenge"
                 or "sub" not in claims
-                or "exp" not in claims
-                or int(claims["exp"]) <= int(time.time())
+                or not isinstance(challenge_jti, str)
+                or not challenge_jti
+                or challenge_exp <= int(time.time())
             ):
                 return expired_response
             user = claims["sub"]
@@ -1172,7 +1266,12 @@ def login(request: Request, body: AppPostLoginBody):
                 status_code=401,
             )
 
-        totp_error = _verify_and_persist_totp(db_user, body.totp_code)
+        totp_error = _verify_and_persist_totp(
+            user,
+            body.totp_code,
+            challenge_jti=challenge_jti,
+            challenge_exp=challenge_exp,
+        )
         if totp_error is not None:
             return totp_error
 
@@ -1186,18 +1285,29 @@ def login(request: Request, body: AppPostLoginBody):
 
     user = body.user
     password = body.password
+    attempt_key = f"{user}|{remote_addr}"
+    now = time.time()
+
+    if password_attempts.is_locked(attempt_key, now):
+        logger.warning("Login rate-limited for user '%s' from %s", user, remote_addr)
+        return JSONResponse(
+            content={"message": "Too many failed login attempts. Try again later."},
+            status_code=429,
+        )
 
     try:
         db_user = User.get_by_id(user)
     except DoesNotExist:
         # Hash anyway so response timing doesn't reveal which usernames exist
         hash_password(password, iterations=auth_config.hash_iterations)
+        password_attempts.record_failure(attempt_key, now)
         logger.warning(f"Login failed for unknown user '{user}' from {remote_addr}")
-        failed_logins.record(user, time.time())
+        failed_logins.record(user, now)
         return JSONResponse(content={"message": "Login failed"}, status_code=401)
 
     password_hash = db_user.password_hash
     if verify_password(password, password_hash):
+        password_attempts.reset(attempt_key)
         role = db_user.role
         if role not in auth_config.roles:
             logger.warning(
@@ -1205,7 +1315,7 @@ def login(request: Request, body: AppPostLoginBody):
                 user,
                 role,
             )
-            failed_logins.record(user, time.time(), known=True)
+            failed_logins.record(user, now, known=True)
             return JSONResponse(content={"message": "Login failed"}, status_code=401)
 
         if db_user.totp_enabled and db_user.totp_secret:
@@ -1220,16 +1330,17 @@ def login(request: Request, body: AppPostLoginBody):
                     status_code=401,
                 )
 
-            totp_error = _verify_and_persist_totp(db_user, body.totp_code)
+            totp_error = _verify_and_persist_totp(user, body.totp_code)
             if totp_error is not None:
                 return totp_error
 
         return _issue_session_response(user, role)
 
+    password_attempts.record_failure(attempt_key, now)
     logger.warning(
         f"Login failed for user '{user}' (invalid password) from {remote_addr}"
     )
-    failed_logins.record(user, time.time(), known=True)
+    failed_logins.record(user, now, known=True)
     return JSONResponse(content={"message": "Login failed"}, status_code=401)
 
 
@@ -1348,9 +1459,35 @@ async def update_password(
     except DoesNotExist:
         return JSONResponse(content={"message": "User not found"}, status_code=404)
 
-    # Require old_password when non-admin user is changing any password
-    # Admin users changing passwords do NOT need to provide the current password
-    if current_role != "admin":
+    # Require old_password when changing one's own password (including admins,
+    # except during first-time setup / reset_admin_password or when password_hash
+    # is empty). Admins resetting another user's account do NOT need old_password.
+    auth_config = request.app.frigate_config.auth
+    is_self_change = current_username == username
+    skip_old_pw = (
+        current_role == "admin"
+        and is_self_change
+        and (
+            bool(auth_config.admin_first_time_login)
+            or bool(auth_config.reset_admin_password)
+            or not user.password_hash
+        )
+    )
+    need_old_password = (current_role != "admin") or (
+        is_self_change and not skip_old_pw
+    )
+
+    if need_old_password:
+        remote_addr = get_remote_addr(request)
+        attempt_key = f"{username}|{remote_addr}"
+        now = time.time()
+        if password_attempts.is_locked(attempt_key, now):
+            return JSONResponse(
+                content={
+                    "message": "Too many failed password attempts. Try again later."
+                },
+                status_code=429,
+            )
         if not body.old_password:
             return JSONResponse(
                 content={"message": "Current password is required"},
@@ -1360,10 +1497,12 @@ async def update_password(
             verify_password, body.old_password, user.password_hash
         )
         if not password_ok:
+            password_attempts.record_failure(attempt_key, now)
             return JSONResponse(
                 content={"message": "Current password is incorrect"},
                 status_code=401,
             )
+        password_attempts.reset(attempt_key)
 
     # Validate new password strength
     is_valid, error_message = validate_password_strength(body.password)
@@ -1511,16 +1650,34 @@ async def setup_totp(request: Request, username: str, body: AppPostTotpSetupBody
             status_code=400,
         )
 
+    remote_addr = get_remote_addr(request)
+    attempt_key = f"{username}|{remote_addr}"
+    now = time.time()
+    if password_attempts.is_locked(attempt_key, now):
+        return JSONResponse(
+            content={"message": "Too many failed password attempts. Try again later."},
+            status_code=429,
+        )
+
     password_ok = await asyncio.to_thread(
         verify_password, body.password, user.password_hash
     )
     if not password_ok:
+        password_attempts.record_failure(attempt_key, now)
         return JSONResponse(
             content={"message": "Current password is incorrect"}, status_code=401
         )
+    password_attempts.reset(attempt_key)
 
     secret = generate_totp_secret()
-    encrypted_secret = await asyncio.to_thread(encrypt_totp_secret, secret)
+    try:
+        encrypted_secret = await asyncio.to_thread(encrypt_totp_secret, secret)
+    except RuntimeError:
+        logger.error("TOTP encryption key unavailable while setting up 2FA")
+        return JSONResponse(
+            content={"message": "Unable to initialize 2FA encryption key."},
+            status_code=500,
+        )
 
     def _save_pending_secret() -> None:
         User.update(
@@ -1540,11 +1697,26 @@ async def setup_totp(request: Request, username: str, body: AppPostTotpSetupBody
     )
 
 
+def _issue_self_session_cookie(
+    request: Request, response: Response, username: str, role: str
+) -> None:
+    auth_config = request.app.frigate_config.auth
+    expiration = int(time.time()) + auth_config.session_length
+    encoded_jwt = create_encoded_jwt(username, role, expiration, request.app.jwt_token)
+    set_jwt_cookie(
+        response,
+        auth_config.cookie_name,
+        encoded_jwt,
+        auth_config.session_length,
+        is_secure_request(request),
+    )
+
+
 @router.post(
     "/users/{username}/totp/enable",
     dependencies=[Depends(allow_any_authenticated())],
     summary="Confirm and enable TOTP 2FA",
-    description="Verifies a 6-digit TOTP code against the pending setup secret, activates 2FA, and returns one-time recovery codes.",
+    description="Verifies a 6-digit TOTP code against the pending setup secret, activates 2FA, revokes older sessions, and returns one-time recovery codes.",
 )
 @limiter.limit(limit_value=rateLimiter.get_limit)
 async def enable_totp(request: Request, username: str, body: AppPostTotpEnableBody):
@@ -1553,6 +1725,7 @@ async def enable_totp(request: Request, username: str, body: AppPostTotpEnableBo
         return current_user
 
     current_username = current_user.get("username")
+    current_role = current_user.get("role")
     if (
         not current_username
         or current_username == "anonymous"
@@ -1571,60 +1744,72 @@ async def enable_totp(request: Request, username: str, body: AppPostTotpEnableBo
             status_code=429,
         )
 
-    try:
-        user = await asyncio.to_thread(User.get_by_id, username)
-    except DoesNotExist:
-        return JSONResponse(content={"message": "User not found"}, status_code=404)
+    def _verify_and_activate() -> tuple[str, int, Any]:
+        with _totp_verify_lock:
+            try:
+                user = User.get_by_id(username)
+            except DoesNotExist:
+                return "error", 404, {"message": "User not found"}
 
-    if user.totp_enabled:
-        return JSONResponse(
-            content={"message": "Two-factor authentication is already enabled"},
-            status_code=400,
-        )
+            if user.totp_enabled:
+                return (
+                    "error",
+                    400,
+                    {"message": "Two-factor authentication is already enabled"},
+                )
 
-    if not user.totp_secret:
-        return JSONResponse(
-            content={"message": "No pending 2FA setup found. Start setup first."},
-            status_code=400,
-        )
+            if not user.totp_secret:
+                return (
+                    "error",
+                    400,
+                    {"message": "No pending 2FA setup found. Start setup first."},
+                )
 
-    try:
-        plaintext_secret = decrypt_totp_secret(user.totp_secret)
-    except ValueError:
-        logger.error("Failed to decrypt pending TOTP secret for user '%s'", username)
-        return JSONResponse(
-            content={"message": "Unable to verify pending 2FA setup. Restart setup."},
-            status_code=500,
-        )
+            try:
+                plaintext_secret = decrypt_totp_secret(user.totp_secret)
+            except ValueError:
+                logger.error(
+                    "Failed to decrypt pending TOTP secret for user '%s'", username
+                )
+                return (
+                    "error",
+                    500,
+                    {"message": "Unable to verify pending 2FA setup. Restart setup."},
+                )
 
-    matched_step = verify_totp_code(plaintext_secret, body.code)
-    if matched_step is None:
-        totp_attempts.record_failure(username, now)
-        return JSONResponse(
-            content={"message": "Invalid verification code"}, status_code=400
-        )
+            matched_step = verify_totp_code(plaintext_secret, body.code)
+            if matched_step is None:
+                totp_attempts.record_failure(username, now)
+                return "error", 400, {"message": "Invalid verification code"}
 
-    plaintext_codes, hashed_codes = await asyncio.to_thread(generate_recovery_codes)
+            plaintext_codes, hashed_codes = generate_recovery_codes()
+            User.update(
+                {
+                    User.totp_enabled: True,
+                    User.totp_recovery_codes: hashed_codes,
+                    User.totp_last_step: matched_step,
+                    User.password_changed_at: datetime.now(),
+                }
+            ).where(User.username == username).execute()
+            refresh_user_session(request, username)
+            return "ok", 200, plaintext_codes
 
-    def _activate_totp() -> None:
-        User.update(
-            {
-                User.totp_enabled: True,
-                User.totp_recovery_codes: hashed_codes,
-                User.totp_last_step: matched_step,
-            }
-        ).where(User.username == username).execute()
+    status, status_code, payload = await asyncio.to_thread(_verify_and_activate)
+    if status != "ok":
+        return JSONResponse(content=payload, status_code=status_code)
 
-    await asyncio.to_thread(_activate_totp)
     totp_attempts.reset(username)
-    return JSONResponse(content={"success": True, "recovery_codes": plaintext_codes})
+    response = JSONResponse(content={"success": True, "recovery_codes": payload})
+    if current_role and getattr(request.app, "jwt_token", None) is not None:
+        _issue_self_session_cookie(request, response, username, current_role)
+    return response
 
 
 @router.post(
     "/users/{username}/totp/disable",
     dependencies=[Depends(allow_any_authenticated())],
     summary="Disable TOTP 2FA",
-    description="Disables TOTP 2FA for a user. Self-disable requires the user's current password and a valid TOTP or recovery code. Admins may reset another user's 2FA without those credentials.",
+    description="Disables TOTP 2FA for a user and revokes older sessions. Self-disable requires the user's current password and a valid TOTP or recovery code. Admins may reset another user's 2FA without those credentials.",
 )
 @limiter.limit(limit_value=rateLimiter.get_limit)
 async def disable_totp(request: Request, username: str, body: AppPostTotpDisableBody):
@@ -1652,6 +1837,16 @@ async def disable_totp(request: Request, username: str, body: AppPostTotpDisable
         return JSONResponse(content={"message": "User not found"}, status_code=404)
 
     if is_self:
+        remote_addr = get_remote_addr(request)
+        attempt_key = f"{username}|{remote_addr}"
+        now = time.time()
+        if password_attempts.is_locked(attempt_key, now):
+            return JSONResponse(
+                content={
+                    "message": "Too many failed password attempts. Try again later."
+                },
+                status_code=429,
+            )
         if not body.password:
             return JSONResponse(
                 content={"message": "Current password is required"}, status_code=400
@@ -1660,46 +1855,61 @@ async def disable_totp(request: Request, username: str, body: AppPostTotpDisable
             verify_password, body.password, user.password_hash
         )
         if not password_ok:
+            password_attempts.record_failure(attempt_key, now)
             return JSONResponse(
                 content={"message": "Current password is incorrect"}, status_code=401
             )
+        password_attempts.reset(attempt_key)
 
-        if user.totp_enabled and user.totp_secret:
-            now = time.time()
-            if totp_attempts.is_locked(username, now):
-                return JSONResponse(
-                    content={
-                        "message": "Too many failed verification attempts. Try again later."
-                    },
-                    status_code=429,
-                )
-            if not body.code:
-                return JSONResponse(
-                    content={"message": "Verification code is required"},
-                    status_code=400,
-                )
-            valid, _, _ = await asyncio.to_thread(
-                _verify_user_second_factor, user, body.code
-            )
-            if not valid:
-                totp_attempts.record_failure(username, now)
-                return JSONResponse(
-                    content={"message": "Invalid verification code"}, status_code=401
-                )
+    def _verify_and_clear() -> tuple[str, int, Any]:
+        with _totp_verify_lock:
+            try:
+                fresh_user = User.get_by_id(username)
+            except DoesNotExist:
+                return "error", 404, {"message": "User not found"}
 
-    def _clear_totp() -> None:
-        User.update(
-            {
-                User.totp_enabled: False,
-                User.totp_secret: None,
-                User.totp_recovery_codes: None,
-                User.totp_last_step: None,
-            }
-        ).where(User.username == username).execute()
+            if is_self and fresh_user.totp_enabled and fresh_user.totp_secret:
+                now = time.time()
+                if totp_attempts.is_locked(username, now):
+                    return (
+                        "error",
+                        429,
+                        {
+                            "message": "Too many failed verification attempts. Try again later."
+                        },
+                    )
+                if not body.code:
+                    return (
+                        "error",
+                        400,
+                        {"message": "Verification code is required"},
+                    )
+                valid, _, _ = _verify_user_second_factor(fresh_user, body.code)
+                if not valid:
+                    totp_attempts.record_failure(username, now)
+                    return "error", 401, {"message": "Invalid verification code"}
 
-    await asyncio.to_thread(_clear_totp)
+            User.update(
+                {
+                    User.totp_enabled: False,
+                    User.totp_secret: None,
+                    User.totp_recovery_codes: None,
+                    User.totp_last_step: None,
+                    User.password_changed_at: datetime.now(),
+                }
+            ).where(User.username == username).execute()
+            refresh_user_session(request, username)
+            return "ok", 200, {"success": True}
+
+    status, status_code, payload = await asyncio.to_thread(_verify_and_clear)
+    if status != "ok":
+        return JSONResponse(content=payload, status_code=status_code)
+
     totp_attempts.reset(username)
-    return JSONResponse(content={"success": True})
+    response = JSONResponse(content=payload)
+    if is_self and current_role and getattr(request.app, "jwt_token", None) is not None:
+        _issue_self_session_cookie(request, response, username, current_role)
+    return response
 
 
 @router.post(
@@ -1738,53 +1948,94 @@ async def regenerate_totp_recovery_codes(
             status_code=400,
         )
 
+    remote_addr = get_remote_addr(request)
+    attempt_key = f"{username}|{remote_addr}"
+    now = time.time()
+    if password_attempts.is_locked(attempt_key, now):
+        return JSONResponse(
+            content={"message": "Too many failed password attempts. Try again later."},
+            status_code=429,
+        )
+
     password_ok = await asyncio.to_thread(
         verify_password, body.password, user.password_hash
     )
     if not password_ok:
+        password_attempts.record_failure(attempt_key, now)
         return JSONResponse(
             content={"message": "Current password is incorrect"}, status_code=401
         )
+    password_attempts.reset(attempt_key)
 
-    now = time.time()
-    if totp_attempts.is_locked(username, now):
-        return JSONResponse(
-            content={
-                "message": "Too many failed verification attempts. Try again later."
-            },
-            status_code=429,
-        )
+    def _verify_and_regenerate() -> tuple[str, int, Any]:
+        with _totp_verify_lock:
+            now_inner = time.time()
+            if totp_attempts.is_locked(username, now_inner):
+                return (
+                    "error",
+                    429,
+                    {
+                        "message": "Too many failed verification attempts. Try again later."
+                    },
+                )
+            try:
+                fresh_user = User.get_by_id(username)
+            except DoesNotExist:
+                return "error", 404, {"message": "User not found"}
 
-    try:
-        plaintext_secret = decrypt_totp_secret(user.totp_secret)
-    except ValueError:
-        logger.error("Failed to decrypt TOTP secret for user '%s'", username)
-        return JSONResponse(
-            content={"message": "Unable to verify 2FA secret"}, status_code=500
-        )
+            if not fresh_user.totp_enabled or not fresh_user.totp_secret:
+                return (
+                    "error",
+                    400,
+                    {"message": "Two-factor authentication is not enabled"},
+                )
 
-    matched_step = verify_totp_code(
-        plaintext_secret, body.code, last_step=user.totp_last_step
-    )
-    if matched_step is None:
-        totp_attempts.record_failure(username, now)
-        return JSONResponse(
-            content={"message": "Invalid verification code"}, status_code=401
-        )
+            try:
+                plaintext_secret = decrypt_totp_secret(fresh_user.totp_secret)
+            except ValueError:
+                logger.error("Failed to decrypt TOTP secret for user '%s'", username)
+                return (
+                    "error",
+                    500,
+                    {"message": "Unable to verify 2FA secret"},
+                )
 
-    plaintext_codes, hashed_codes = await asyncio.to_thread(generate_recovery_codes)
+            matched_step = verify_totp_code(
+                plaintext_secret, body.code, last_step=fresh_user.totp_last_step
+            )
+            if matched_step is None:
+                totp_attempts.record_failure(username, now_inner)
+                return "error", 401, {"message": "Invalid verification code"}
 
-    def _save_recovery_codes() -> None:
-        User.update(
-            {
-                User.totp_recovery_codes: hashed_codes,
-                User.totp_last_step: matched_step,
-            }
-        ).where(User.username == username).execute()
+            plaintext_codes, hashed_codes = generate_recovery_codes()
+            updated = (
+                User.update(
+                    {
+                        User.totp_recovery_codes: hashed_codes,
+                        User.totp_last_step: matched_step,
+                    }
+                )
+                .where(
+                    (User.username == username)
+                    & (
+                        User.totp_last_step.is_null(True)
+                        | (User.totp_last_step < matched_step)
+                    )
+                )
+                .execute()
+            )
+            if updated != 1:
+                totp_attempts.record_failure(username, now_inner)
+                return "error", 401, {"message": "Invalid verification code"}
 
-    await asyncio.to_thread(_save_recovery_codes)
+            return "ok", 200, plaintext_codes
+
+    status, status_code, payload = await asyncio.to_thread(_verify_and_regenerate)
+    if status != "ok":
+        return JSONResponse(content=payload, status_code=status_code)
+
     totp_attempts.reset(username)
-    return JSONResponse(content={"success": True, "recovery_codes": plaintext_codes})
+    return JSONResponse(content={"success": True, "recovery_codes": payload})
 
 
 async def require_camera_access(

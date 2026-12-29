@@ -824,9 +824,7 @@ export default function Settings() {
         for (const [streamName, urls] of Object.entries(liveStreams)) {
           if (urls[0]) {
             go2rtcUpdates.push(
-              axios.put(
-                `go2rtc/streams/${streamName}?src=${encodeURIComponent(urls[0])}`,
-              ),
+              axios.put(`go2rtc/streams/${streamName}`, { src: urls[0] }),
             );
           }
         }
@@ -839,8 +837,16 @@ export default function Settings() {
         savedKeys.push("go2rtc_streams");
         successCount++;
       } catch (error) {
+        const status = axios.isAxiosError(error)
+          ? error.response?.status
+          : undefined;
+        const message =
+          error instanceof Error ? error.message : "Unknown error";
         // eslint-disable-next-line no-console
-        console.error("Save All – error saving go2rtc streams", error);
+        console.error("Save All – error saving go2rtc streams", {
+          status,
+          message,
+        });
         failCount++;
       }
     }
@@ -889,8 +895,13 @@ export default function Settings() {
         savedKeys.push(key);
         successCount++;
       } catch (error) {
+        const status = axios.isAxiosError(error)
+          ? error.response?.status
+          : undefined;
+        const message =
+          error instanceof Error ? error.message : "Unknown error";
         // eslint-disable-next-line no-console
-        console.error("Save All – error saving", key, error);
+        console.error("Save All – error saving", { key, status, message });
         failCount++;
       }
     }

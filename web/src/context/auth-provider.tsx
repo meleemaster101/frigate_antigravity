@@ -1,6 +1,8 @@
 import axios from "axios";
 import { useEffect, useState } from "react";
 import useSWR from "swr";
+import { baseUrl } from "@/api/baseUrl";
+import { sanitizeLogoutUrl } from "@/api/auth-redirect";
 import { AuthContext, AuthState } from "./auth-context";
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
@@ -73,7 +75,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }));
   };
 
-  const logout = () => {
+  const logout = async (customLogoutUrl?: string) => {
+    let redirectTarget = `${baseUrl}login`;
+    try {
+      const response = await axios.post(
+        "logout",
+        {},
+        { withCredentials: true },
+      );
+      const serverRedirect = sanitizeLogoutUrl(response.data?.redirect);
+      if (serverRedirect) {
+        redirectTarget = serverRedirect;
+      }
+    } catch {
+      // Clear local auth state and navigate even if the request fails
+    }
+
     setAuth({
       user: null,
       allowedCameras: [],
@@ -81,7 +98,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       isLoading: false,
       isAuthenticated: true,
     });
-    axios.get("/logout", { withCredentials: true });
+
+    const safeCustomUrl = sanitizeLogoutUrl(customLogoutUrl);
+    window.location.href = safeCustomUrl ?? redirectTarget;
   };
 
   return <AuthContext value={{ auth, login, logout }}>{children}</AuthContext>;

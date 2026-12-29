@@ -335,9 +335,9 @@ export default function CameraWizardDialog({
                     // also update the running go2rtc instance for immediate effect
                     const updatePromises = Object.entries(go2rtcStreams).map(
                       ([streamName, urls]) =>
-                        axios.put(
-                          `go2rtc/streams/${streamName}?src=${encodeURIComponent(urls[0])}`,
-                        ),
+                        axios.put(`go2rtc/streams/${streamName}`, {
+                          src: urls[0],
+                        }),
                     );
 
                     Promise.allSettled(updatePromises).then(() => {

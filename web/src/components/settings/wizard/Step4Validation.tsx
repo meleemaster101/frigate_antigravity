@@ -70,10 +70,11 @@ export default function Step4Validation({
   const performStreamValidation = useCallback(
     async (stream: StreamConfig): Promise<TestResult> => {
       try {
-        const response = await axios.get("ffprobe", {
-          params: { paths: stream.url, detailed: true },
-          timeout: 10000,
-        });
+        const response = await axios.post(
+          "ffprobe",
+          { paths: stream.url, detailed: true },
+          { timeout: 10000 },
+        );
 
         return ffprobeToTestResult(response.data?.[0]);
       } catch (error) {
@@ -628,9 +629,7 @@ function StreamPreview({
     // Register stream with go2rtc
     const streamUrl = stream.useFfmpeg ? `ffmpeg:${stream.url}` : stream.url;
     axios
-      .put(`go2rtc/streams/${streamId}`, null, {
-        params: { src: streamUrl },
-      })
+      .put(`go2rtc/streams/${streamId}`, { src: streamUrl })
       .then(async () => {
         // Add small delay to allow go2rtc api to run and initialize the stream
         setTimeout(() => {

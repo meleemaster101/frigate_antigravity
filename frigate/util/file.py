@@ -431,7 +431,9 @@ class FileLock:
         self._cleanup_stale_lock()
 
         try:
-            self._fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR)
+            self._fd = os.open(
+                self.lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
+            )
 
             start_time = time.monotonic()
             while time.monotonic() - start_time < timeout:

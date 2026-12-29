@@ -24,7 +24,7 @@ peewee == 4.5.*
 peewee_migrate == 2.5.*
 psutil == 7.2.*
 pydantic == 2.14.*
-git+https://github.com/fbcotter/py3nvml#egg=py3nvml
+git+https://github.com/fbcotter/py3nvml@0545dfd39858c1552aaabc52ea3fbcb7f5714853#egg=py3nvml
 tzdata == 2026.6
 pyzmq == 27.3.*
 ruamel.yaml == 0.19.*

@@ -11,7 +11,7 @@ export interface AuthState {
 interface AuthContextType {
   auth: AuthState;
   login: (user: AuthState["user"]) => void;
-  logout: () => void;
+  logout: (customLogoutUrl?: string) => Promise<void>;
 }
 
 export const AuthContext = createContext<AuthContextType>({
@@ -23,5 +23,5 @@ export const AuthContext = createContext<AuthContextType>({
     isAuthenticated: false,
   },
   login: () => {},
-  logout: () => {},
+  logout: async () => {},
 });

@@ -3,7 +3,6 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { baseUrl } from "../../api/baseUrl";
 import { cn } from "@/lib/utils";
 import { TooltipPortal } from "@radix-ui/react-tooltip";
 import { isDesktop } from "react-device-detect";
@@ -25,12 +24,13 @@ import {
 import { LuLogOut, LuShieldCheck, LuSquarePen } from "react-icons/lu";
 import useSWR from "swr";
 
-import { useState } from "react";
+import { useContext, useState } from "react";
 import axios from "axios";
 import { toast } from "sonner";
 import SetPasswordDialog from "../overlay/SetPasswordDialog";
 import TotpDialog from "../overlay/TotpDialog";
 import { useTranslation } from "react-i18next";
+import { AuthContext } from "@/context/auth-context";
 
 type AccountSettingsProps = {
   className?: string;
@@ -38,9 +38,9 @@ type AccountSettingsProps = {
 
 export default function AccountSettings({ className }: AccountSettingsProps) {
   const { t } = useTranslation(["views/settings", "common"]);
+  const { logout } = useContext(AuthContext);
   const { data: profile, mutate: mutateProfile } = useSWR("profile");
   const { data: config } = useSWR("config");
-  const logoutUrl = config?.proxy?.logout_url || `${baseUrl}api/logout`;
 
   const [passwordDialogOpen, setPasswordDialogOpen] = useState(false);
   const [totpDialogOpen, setTotpDialogOpen] = useState(false);
@@ -56,7 +56,7 @@ export default function AccountSettings({ className }: AccountSettingsProps) {
     if (!profile?.username || profile.username === "anonymous") return;
     setIsPasswordLoading(true);
     axios
-      .put(`users/${profile.username}/password`, {
+      .put(`users/${encodeURIComponent(profile.username)}/password`, {
         password,
         old_password: oldPassword,
       })
@@ -162,13 +162,11 @@ export default function AccountSettings({ className }: AccountSettingsProps) {
               "flex w-full items-center gap-2",
               isDesktop ? "cursor-pointer" : "p-2 text-sm",
             )}
-            asChild
             aria-label={t("menu.user.logout", { ns: "common" })}
+            onClick={() => void logout(config?.proxy?.logout_url)}
           >
-            <a href={logoutUrl} className="flex items-center gap-2">
-              <LuLogOut className="mr-2 size-4" />
-              <span>{t("menu.user.logout", { ns: "common" })}</span>
-            </a>
+            <LuLogOut className="mr-2 size-4" />
+            <span>{t("menu.user.logout", { ns: "common" })}</span>
           </MenuItem>
         </div>
       </Content>

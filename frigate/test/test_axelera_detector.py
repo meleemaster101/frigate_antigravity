@@ -10,6 +10,8 @@ the vendor SDK or a Metis card.
 import json
 import os
 import shutil
+import stat
+import subprocess
 import sys
 import tempfile
 import types
@@ -383,20 +385,29 @@ class TestRuntimeToolShims(unittest.TestCase):
                     ax._ensure_runtime_enumeration_tools()
                 finally:
                     ax.MODEL_CACHE_DIR = orig_cache
-                bindir = os.path.join(cache, "axelera", "bin")
-                for tool in ("lspci", "lsmod"):
-                    self.assertTrue(os.access(os.path.join(bindir, tool), os.X_OK))
-                self.assertTrue(os.environ["PATH"].startswith(bindir))
-                # the shims are valid sh and produce their /proc, /sys reads
-                import subprocess
-
-                out = subprocess.run(
-                    [sh_bin, os.path.join(bindir, "lsmod")],
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(out.returncode, 0)
-                self.assertIn("Module", out.stdout.splitlines()[0])
+                bindir = os.environ["PATH"].split(os.pathsep)[-1]
+                try:
+                    self.assertTrue(os.environ["PATH"].endswith(os.pathsep + bindir))
+                    self.assertEqual(stat.S_IMODE(os.stat(bindir).st_mode), 0o700)
+                    for tool in ("lspci", "lsmod"):
+                        tool_path = os.path.join(bindir, tool)
+                        self.assertTrue(os.access(tool_path, os.X_OK))
+                        syntax = subprocess.run(
+                            [sh_bin, "-n", tool_path],
+                            capture_output=True,
+                            text=True,
+                        )
+                        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+                    if os.path.isfile("/proc/modules"):
+                        out = subprocess.run(
+                            [sh_bin, os.path.join(bindir, "lsmod")],
+                            capture_output=True,
+                            text=True,
+                        )
+                        self.assertEqual(out.returncode, 0)
+                        self.assertIn("Module", out.stdout.splitlines()[0])
+                finally:
+                    shutil.rmtree(bindir, ignore_errors=True)
         finally:
             os.environ["PATH"] = saved_path
             tmp.cleanup()

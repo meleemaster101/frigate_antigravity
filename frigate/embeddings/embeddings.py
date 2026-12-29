@@ -28,6 +28,7 @@ from frigate.models import Event, Trigger
 from frigate.types import ModelStatusTypesEnum
 from frigate.util.builtin import EventsPerSecond, InferenceSpeed, serialize
 from frigate.util.file import get_event_thumbnail_bytes
+from frigate.util.path import get_trigger_thumbnail_path
 
 from .genai_embedding import GenAIEmbedding
 from .onnx.jina_v1_embedding import JinaV1ImageEmbedding, JinaV1TextEmbedding
@@ -600,9 +601,15 @@ class Embeddings:
         self, camera: str, event_id: str, thumbnail: bytes
     ) -> None:
         """Write the thumbnail to the trigger directory."""
+        path = get_trigger_thumbnail_path(camera, event_id)
+        if path is None:
+            logger.error(
+                f"Refusing to write thumbnail for invalid trigger path {event_id!r} in {camera!r}."
+            )
+            return
         try:
-            os.makedirs(os.path.join(TRIGGER_DIR, camera), exist_ok=True)
-            with open(os.path.join(TRIGGER_DIR, camera, f"{event_id}.webp"), "wb") as f:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
                 f.write(thumbnail)
             logger.debug(
                 f"Writing thumbnail for trigger with data {event_id} in {camera}."
@@ -614,8 +621,14 @@ class Embeddings:
 
     def remove_trigger_thumbnail(self, camera: str, event_id: str) -> None:
         """Write the thumbnail to the trigger directory."""
+        path = get_trigger_thumbnail_path(camera, event_id)
+        if path is None:
+            logger.error(
+                f"Refusing to delete thumbnail for invalid trigger path {event_id!r} in {camera!r}."
+            )
+            return
         try:
-            os.remove(os.path.join(TRIGGER_DIR, camera, f"{event_id}.webp"))
+            os.remove(path)
             logger.debug(
                 f"Deleted thumbnail for trigger with data {event_id} in {camera}."
             )
@@ -648,11 +661,15 @@ class Embeddings:
                     f"No thumbnail embedding found for image ID: {trigger.data}, generating from saved trigger thumbnail"
                 )
 
+                path = get_trigger_thumbnail_path(camera_name, trigger.data)
+                if path is None:
+                    logger.error(
+                        f"Refusing to read thumbnail for trigger {trigger_name} with invalid ID {trigger.data!r}"
+                    )
+                    return b""
+
                 try:
-                    with open(
-                        os.path.join(TRIGGER_DIR, camera_name, f"{trigger.data}.webp"),
-                        "rb",
-                    ) as f:
+                    with open(path, "rb") as f:
                         thumbnail = f.read()
                 except Exception as e:
                     logger.error(

@@ -744,8 +744,8 @@ function CameraDetailsEditor({
             const trimmed = val.trim();
             if (!trimmed) return true;
             try {
-              new URL(trimmed);
-              return true;
+              const parsed = new URL(trimmed);
+              return parsed.protocol === "http:" || parsed.protocol === "https:";
             } catch {
               return false;
             }

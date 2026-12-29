@@ -30,11 +30,13 @@ the raw int8 AIPU tensors into boxes + class scores, so the plugin only
 dequantizes the heads and runs a thin class-max + NMS.
 """
 
+import atexit
 import json
 import logging
 import os
 import queue
 import shutil
+import tempfile
 import threading
 import zipfile
 from typing import ClassVar, Literal
@@ -884,14 +886,16 @@ def _ensure_runtime_enumeration_tools() -> None:
     against the driver count) and ``lsmod`` (AIPU driver presence) through
     popen and greps their output. Both only read /sys and /proc, which are
     readable in the container, so when the real tools are absent (slim image)
-    the plugin supplies shell stand-ins in a directory it owns and prepends
+    the plugin supplies shell stand-ins in a private temp directory and appends
     that to PATH. The real tools always win when installed.
     """
     if shutil.which("lspci") is not None and shutil.which("lsmod") is not None:
         return
-    bin_dir = os.path.join(MODEL_CACHE_DIR, DETECTOR_KEY, "bin")
+    bin_dir = ""
     try:
-        os.makedirs(bin_dir, exist_ok=True)
+        bin_dir = tempfile.mkdtemp(prefix="frigate-axelera-bin-")
+        os.chmod(bin_dir, 0o700)
+        atexit.register(shutil.rmtree, bin_dir, True)
         scripts = {
             # lsmod(8)-shaped output built from /proc/modules
             "lsmod": (
@@ -918,12 +922,19 @@ def _ensure_runtime_enumeration_tools() -> None:
             if shutil.which(name) is not None:
                 continue
             path = os.path.join(bin_dir, name)
-            with open(path, "w") as f:
+            fd = os.open(
+                path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755
+            )
+            with os.fdopen(fd, "w") as f:
                 f.write(body)
-            os.chmod(path, 0o755)
-        os.environ["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
-        logger.debug("axelera: prepended runtime tools dir %s to PATH", bin_dir)
+        current_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = (
+            f"{current_path}{os.pathsep}{bin_dir}" if current_path else bin_dir
+        )
+        logger.debug("axelera: appended runtime tools dir %s to PATH", bin_dir)
     except OSError as exc:
+        if bin_dir:
+            shutil.rmtree(bin_dir, ignore_errors=True)
         logger.warning(
             "axelera: could not install runtime enumeration helpers in %s: %s",
             bin_dir,

@@ -1,8 +1,9 @@
 import os
 from enum import Enum
 from typing import Literal
+from urllib.parse import urlparse
 
-from pydantic import Field, PrivateAttr, model_validator
+from pydantic import Field, PrivateAttr, field_validator, model_validator
 
 from frigate.const import (
     CACHE_DIR,
@@ -190,6 +191,16 @@ class CameraConfig(FrigateBaseModel):
         title="Camera URL",
         description="URL to visit the camera directly from system page",
     )
+
+    @field_validator("webui_url")
+    @classmethod
+    def validate_webui_url(cls, v: str | None) -> str | None:
+        if v is None or v == "":
+            return v
+        parsed = urlparse(v)
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            return v
+        raise ValueError("webui_url must use http:// or https://")
 
     profiles: dict[str, CameraProfileConfig] = Field(
         default_factory=dict,

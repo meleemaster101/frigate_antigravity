@@ -7,7 +7,7 @@ import re
 from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlparse
 
 import httpx
 import requests
@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import JSONResponse
 from filelock import FileLock, Timeout
 from onvif import ONVIFCamera, ONVIFError
+from pydantic import BaseModel
 from ruamel.yaml import YAML
 from zeep.exceptions import Fault, TransportError
 from zeep.transports import AsyncTransport
@@ -59,6 +60,58 @@ from frigate.util.services import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=[Tags.camera])
+
+
+class Go2RtcStreamPutBody(BaseModel):
+    src: str = ""
+
+
+class FfprobeBody(BaseModel):
+    paths: str = ""
+    detailed: bool = False
+
+
+class FfprobeSnapshotBody(BaseModel):
+    url: str = ""
+    timeout: int = 10
+
+
+class ReolinkDetectBody(BaseModel):
+    host: str = ""
+    username: str = ""
+    password: str = ""
+
+
+class OnvifProbeBody(BaseModel):
+    host: str = ""
+    port: int = 80
+    username: str = ""
+    password: str = ""
+    test: bool = False
+    auth_type: str = "basic"
+
+
+_ALLOWED_STREAM_URI_SCHEMES = frozenset({"rtsp", "rtsps", "http", "https"})
+
+
+def _normalize_probe_host(host: str) -> str:
+    return host.strip().strip("[]").lower()
+
+
+def _is_safe_onvif_stream_uri(uri: Any, expected_host: str) -> bool:
+    if not isinstance(uri, str) or not uri or uri.startswith("-"):
+        return False
+    try:
+        parsed = urlparse(uri)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in _ALLOWED_STREAM_URI_SCHEMES:
+        return False
+    if not parsed.hostname:
+        return False
+    return _normalize_probe_host(parsed.hostname) == _normalize_probe_host(
+        expected_host
+    )
 
 
 def _is_valid_host(host: str) -> bool:
@@ -173,9 +226,15 @@ def go2rtc_camera_stream(request: Request, stream_name: str):
 @router.put(
     "/go2rtc/streams/{stream_name}", dependencies=[Depends(require_role(["admin"]))]
 )
-def go2rtc_add_stream(request: Request, stream_name: str, src: str = ""):
+def go2rtc_add_stream(
+    request: Request,
+    stream_name: str,
+    src: str = "",
+    body: Go2RtcStreamPutBody | None = None,
+):
     """Add or update a go2rtc stream configuration."""
-    if src and is_restricted_go2rtc_api_source(src):
+    effective_src = body.src if body is not None and body.src else src
+    if effective_src and is_restricted_go2rtc_api_source(effective_src):
         logger.warning(
             "Rejected go2rtc stream '%s' with restricted source",
             stream_name,
@@ -190,11 +249,11 @@ def go2rtc_add_stream(request: Request, stream_name: str, src: str = ""):
 
     try:
         params = {"name": stream_name}
-        if src:
+        if effective_src:
             try:
-                resolved_src = substitute_frigate_vars(src)
+                resolved_src = substitute_frigate_vars(effective_src)
             except UnknownVariableError:
-                resolved_src = src
+                resolved_src = effective_src
 
             if is_restricted_go2rtc_api_source(resolved_src):
                 logger.warning(
@@ -303,6 +362,11 @@ async def go2rtc_stream_bitrate(request: Request, stream_name: str):
         )
 
     return JSONResponse(content={"success": True, "kbps": round(kbps)})
+
+
+@router.post("/ffprobe", dependencies=[Depends(require_role(["admin"]))])
+def ffprobe_post(request: Request, body: FfprobeBody):
+    return ffprobe(request, paths=body.paths, detailed=body.detailed)
 
 
 @router.get("/ffprobe", dependencies=[Depends(require_role(["admin"]))])
@@ -481,6 +545,11 @@ async def keyframe_analysis(request: Request, camera: str = ""):
     return JSONResponse(content=result)
 
 
+@router.post("/ffprobe/snapshot", dependencies=[Depends(require_role(["admin"]))])
+def ffprobe_snapshot_post(request: Request, body: FfprobeSnapshotBody):
+    return ffprobe_snapshot(request, url=body.url, timeout=body.timeout)
+
+
 @router.get("/ffprobe/snapshot", dependencies=[Depends(require_role(["admin"]))])
 def ffprobe_snapshot(request: Request, url: str = "", timeout: int = 10):
     """Get a snapshot from a stream URL using ffmpeg."""
@@ -513,6 +582,13 @@ def ffprobe_snapshot(request: Request, url: str = "", timeout: int = 10):
             content={"success": False, "message": "Failed to capture snapshot"},
             status_code=500,
         )
+
+
+@router.post("/reolink/detect", dependencies=[Depends(require_role(["admin"]))])
+def reolink_detect_post(body: ReolinkDetectBody):
+    return reolink_detect(
+        host=body.host, username=body.username, password=body.password
+    )
 
 
 @router.get("/reolink/detect", dependencies=[Depends(require_role(["admin"]))])
@@ -734,6 +810,27 @@ def _supports_continuous_pan_tilt(nodes) -> bool:
             return True
 
     return False
+
+
+@router.post(
+    "/onvif/probe",
+    dependencies=[Depends(require_role(["admin"]))],
+    summary="Probe ONVIF device",
+    description=(
+        "Probe an ONVIF device using credentials in the JSON request body so "
+        "passwords are not logged in URL query strings."
+    ),
+)
+async def onvif_probe_post(request: Request, body: OnvifProbeBody):
+    return await onvif_probe(
+        request=request,
+        host=body.host,
+        port=body.port,
+        username=body.username,
+        password=body.password,
+        test=body.test,
+        auth_type=body.auth_type,
+    )
 
 
 @router.get(
@@ -1097,6 +1194,12 @@ async def onvif_probe(
                             logger.debug(
                                 f"GetStreamUri returned for token {token}: {uri}"
                             )
+                            if not _is_safe_onvif_stream_uri(uri, host):
+                                logger.warning(
+                                    "Skipping ONVIF GetStreamUri for token %s: unexpected scheme or host",
+                                    token,
+                                )
+                                continue
                             # If credentials were provided, do NOT add the unauthenticated URI.
                             try:
                                 if isinstance(uri, str) and uri.startswith("rtsp://"):
@@ -1126,7 +1229,7 @@ async def onvif_probe(
                                             }
                                         )
                                 else:
-                                    # Non-RTSP URIs (e.g., http-flv) — add as returned.
+                                    # Non-RTSP URIs (e.g., http-flv) on the same camera host.
                                     rtsp_candidates.append(
                                         {
                                             "source": "GetStreamUri",

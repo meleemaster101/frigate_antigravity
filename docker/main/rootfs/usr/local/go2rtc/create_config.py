@@ -52,9 +52,12 @@ go2rtc_config: dict[str, Any] = config.get("go2rtc", {})
 
 # Need to enable CORS for go2rtc so the frigate integration / card work automatically
 if go2rtc_config.get("api") is None:
-    go2rtc_config["api"] = {"origin": "*"}
-elif go2rtc_config["api"].get("origin") is None:
-    go2rtc_config["api"]["origin"] = "*"
+    go2rtc_config["api"] = {"listen": "127.0.0.1:1984", "origin": "*"}
+else:
+    if go2rtc_config["api"].get("origin") is None:
+        go2rtc_config["api"]["origin"] = "*"
+    if go2rtc_config["api"].get("listen") is None:
+        go2rtc_config["api"]["listen"] = "127.0.0.1:1984"
 
 # Need to set default location for HA config
 if go2rtc_config.get("hass") is None:

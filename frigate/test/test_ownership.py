@@ -67,7 +67,14 @@ class TestChownToRuntime(unittest.TestCase):
     @patch("frigate.util.ownership.get_runtime_ids", return_value=(1500, 1500))
     def test_chowns_to_runtime_ids(self, _, chown):
         ownership.chown_to_runtime("/config/test")
-        chown.assert_called_once_with("/config/test", 1500, 1500)
+        chown.assert_called_once_with("/config/test", 1500, 1500, follow_symlinks=False)
+
+    @patch("frigate.util.ownership.os.chown")
+    @patch("frigate.util.ownership.os.path.islink", return_value=True)
+    @patch("frigate.util.ownership.get_runtime_ids", return_value=(1500, 1500))
+    def test_skips_symlinks(self, _ids, _islink, chown):
+        ownership.chown_to_runtime("/config/symlink")
+        chown.assert_not_called()
 
     @patch("frigate.util.ownership.os.chown", side_effect=OSError("ro fs"))
     @patch("frigate.util.ownership.get_runtime_ids", return_value=(1500, 1500))

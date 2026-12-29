@@ -19,7 +19,7 @@ from ruamel.yaml import YAML
 
 RUNTIME_OWNER = "go2rtc"
 SHARED_GROUP = "frigate-data"
-MODE = 0o664
+MODE = 0o660
 MAX_BYTES = 10 * 1024 * 1024
 
 

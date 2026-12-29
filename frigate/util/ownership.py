@@ -35,14 +35,18 @@ def get_runtime_ids() -> tuple[int, int] | None:
 
 
 def chown_to_runtime(path: str) -> None:
-    """Best-effort chown of path to the runtime user."""
+    """Best-effort chown of path to the runtime user without following symlinks."""
     ids = get_runtime_ids()
 
     if ids is None:
         return
 
+    if os.path.islink(path):
+        logger.warning(f"Refusing to chown symlink {path}")
+        return
+
     try:
-        os.chown(path, *ids)
+        os.chown(path, *ids, follow_symlinks=False)
     except OSError as err:
         logger.warning(f"Unable to set ownership of {path}: {err}")
 

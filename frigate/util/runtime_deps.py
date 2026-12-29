@@ -145,10 +145,11 @@ def resolve_url(url: str) -> str:
 
 def find_tool(name: str) -> str:
     """Resolve a CLI tool, preferring the runtime-installed copy."""
-    candidate = user_base() / "bin" / name
+    if _usable_reason() is None:
+        candidate = user_base() / "bin" / name
 
-    if candidate.is_file() and os.access(candidate, os.X_OK):
-        return str(candidate)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
 
     return shutil.which(name) or name
 

@@ -77,6 +77,12 @@ export default function TotpDialog({
 
   useEffect(() => {
     if (!show || !username) {
+      if (!show) {
+        resetFormFields();
+        setSecret("");
+        setOtpauthUri("");
+        setRecoveryCodes([]);
+      }
       return;
     }
 

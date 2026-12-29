@@ -88,6 +88,7 @@ export function UserAuthForm({ className, ...props }: UserAuthFormProps) {
           err.response?.data?.totp_required === true &&
           err.response?.data?.totp_challenge
         ) {
+          form.setValue("password", "");
           setTotpChallenge(err.response.data.totp_challenge);
           setTotpCode("");
           setIsLoading(false);
@@ -159,6 +160,7 @@ export function UserAuthForm({ className, ...props }: UserAuthFormProps) {
           toast.error(t("form.errors.totpExpired"), {
             position: "top-center",
           });
+          form.setValue("password", "");
           setTotpChallenge(null);
           setTotpCode("");
         } else {
@@ -218,6 +220,7 @@ export function UserAuthForm({ className, ...props }: UserAuthFormProps) {
               disabled={isLoading}
               type="button"
               onClick={() => {
+                form.setValue("password", "");
                 setTotpChallenge(null);
                 setTotpCode("");
               }}

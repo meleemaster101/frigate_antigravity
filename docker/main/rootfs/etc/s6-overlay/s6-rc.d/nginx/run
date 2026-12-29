@@ -116,9 +116,12 @@ else
 
     if [ ! \( -f "$cert_path/privkey.pem" -a -f "$cert_path/fullchain.pem" \) ]; then
         echo "[INFO] No TLS certificate found. Generating a self signed certificate..."
-        "${gen[@]}" openssl req -new -newkey rsa:4096 -days 365 -nodes -x509 \
-            -subj "/O=FRIGATE DEFAULT CERT/CN=*" \
-            -keyout "$cert_path/privkey.pem" -out "$cert_path/fullchain.pem" 2>/dev/null
+        (
+            umask 077
+            "${gen[@]}" openssl req -new -newkey rsa:4096 -days 365 -nodes -x509 \
+                -subj "/O=FRIGATE DEFAULT CERT/CN=*" \
+                -keyout "$cert_path/privkey.pem" -out "$cert_path/fullchain.pem" 2>/dev/null
+        )
         "${gen[@]}" chmod 600 "$cert_path/privkey.pem"
         "${gen[@]}" chmod 644 "$cert_path/fullchain.pem"
     fi

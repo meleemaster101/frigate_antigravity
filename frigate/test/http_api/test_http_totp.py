@@ -377,6 +377,7 @@ class TestHttpTotpAndSession(BaseTestHttp):
             self.assertNotIn("set-cookie", step1.headers)
 
             # Challenge JWT must NEVER pass /auth as Bearer or cookie
+            client.cookies.clear()
             bearer_resp = client.get(
                 "/auth",
                 headers={

@@ -7,7 +7,6 @@ from io import BytesIO
 from typing import Any
 
 import numpy as np
-import requests
 from PIL import Image
 
 from frigate.const import UPDATE_MODEL_STATE
@@ -15,9 +14,6 @@ from frigate.types import ModelStatusTypesEnum
 from frigate.util.downloader import ModelDownloader
 
 logger = logging.getLogger(__name__)
-
-
-MAX_IMAGE_BYTES = 20 * 1024 * 1024
 
 
 class BaseEmbedding(ABC):
@@ -69,21 +65,7 @@ class BaseEmbedding(ABC):
     def _process_image(self, image, output: str = "RGB") -> Image.Image:
         if isinstance(image, str):
             if image.startswith(("http://", "https://")):
-                with requests.get(image, timeout=10, stream=True) as response:
-                    response.raise_for_status()
-                    buf = BytesIO()
-                    total = 0
-                    for chunk in response.iter_content(chunk_size=65536):
-                        if not chunk:
-                            continue
-                        total += len(chunk)
-                        if total > MAX_IMAGE_BYTES:
-                            raise ValueError(
-                                f"Remote image exceeds maximum allowed size ({MAX_IMAGE_BYTES} bytes)"
-                            )
-                        buf.write(chunk)
-                    buf.seek(0)
-                    image = Image.open(buf).convert(output)
+                raise ValueError("Remote image URLs are not supported")
         elif isinstance(image, bytes):
             image = Image.open(BytesIO(image)).convert(output)
         elif isinstance(image, np.ndarray):

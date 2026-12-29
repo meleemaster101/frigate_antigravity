@@ -2,7 +2,7 @@
 
 set -euxo pipefail
 
-SQLITE3_VERSION="3.46.1"
+SQLITE3_VERSION="3.55.0"
 PYSQLITE3_VERSION="0.5.3"
 
 # Install libsqlite3-dev if not present (needed for some base images like NVIDIA TensorRT)
@@ -17,10 +17,12 @@ if [[ ! -d "sqlite" ]]; then
   cd sqlite
 
   # Download the pre-built amalgamation from sqlite.org
-  # For SQLite 3.46.1, the amalgamation version is 3460100
-  SQLITE_AMALGAMATION_VERSION="3460100"
+  # For SQLite 3.55.0, the amalgamation version is 3550000
+  SQLITE_AMALGAMATION_VERSION="3550000"
+  SQLITE_AMALGAMATION_SHA256="c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782"
 
-  wget https://www.sqlite.org/2024/sqlite-amalgamation-${SQLITE_AMALGAMATION_VERSION}.zip -O sqlite-amalgamation.zip
+  wget https://www.sqlite.org/2026/sqlite-amalgamation-${SQLITE_AMALGAMATION_VERSION}.zip -O sqlite-amalgamation.zip
+  echo "${SQLITE_AMALGAMATION_SHA256}  sqlite-amalgamation.zip" | sha256sum -c -
   unzip sqlite-amalgamation.zip
   mv sqlite-amalgamation-${SQLITE_AMALGAMATION_VERSION}/* .
   rmdir sqlite-amalgamation-${SQLITE_AMALGAMATION_VERSION}

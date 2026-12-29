@@ -21,11 +21,52 @@ import type { ChatStats, ShowStatsMode } from "@/types/chat";
 import { baseUrl } from "@/api/baseUrl";
 
 // Assistant output can carry prompt-injected URLs, and the browser fetches
-// images without a click, so only same-origin images render.
+// images without a click, so only same-origin links and read-only image routes render.
 function isSameOrigin(url: string | undefined): boolean {
   if (!url) return false;
   try {
-    return new URL(url, baseUrl).origin === window.location.origin;
+    const parsed = new URL(url, baseUrl);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      parsed.origin === window.location.origin
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isSafeChatImageUrl(url: string | undefined): boolean {
+  if (!url) return false;
+  try {
+    const base = new URL(baseUrl, window.location.origin);
+    const parsed = new URL(url, base);
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      parsed.origin !== window.location.origin
+    ) {
+      return false;
+    }
+    const basePath = base.pathname.endsWith("/")
+      ? base.pathname
+      : `${base.pathname}/`;
+    if (!parsed.pathname.startsWith(basePath)) {
+      return false;
+    }
+    const relPath = `/${parsed.pathname.slice(basePath.length)}`;
+    if (relPath.includes("..") || relPath.includes("\\")) {
+      return false;
+    }
+    const decoded = decodeURIComponent(relPath);
+    if (decoded.includes("..") || decoded.includes("\\")) {
+      return false;
+    }
+    return (
+      /^\/api\/events\/[^/]+\/(thumbnail\.(webp|jpg)|snapshot(-clean)?\.(jpg|webp))$/.test(
+        relPath,
+      ) ||
+      /^\/api\/[^/]+\/latest\.(jpg|webp)$/.test(relPath) ||
+      /^\/clips\/.+$/.test(relPath)
+    );
   } catch {
     return false;
   }
@@ -236,7 +277,7 @@ export function MessageBubble({
                   />
                 ),
                 img: ({ node: _n, src, alt, ...props }) =>
-                  typeof src === "string" && isSameOrigin(src) ? (
+                  typeof src === "string" && isSafeChatImageUrl(src) ? (
                     <img src={src} alt={alt} {...props} />
                   ) : (
                     <>{alt}</>

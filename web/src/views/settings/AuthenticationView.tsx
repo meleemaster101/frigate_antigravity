@@ -94,7 +94,10 @@ export default function AuthenticationView({
     (user: string, password: string, oldPassword?: string) => {
       setIsPasswordLoading(true);
       axios
-        .put(`users/${user}/password`, { password, old_password: oldPassword })
+        .put(`users/${encodeURIComponent(user)}/password`, {
+          password,
+          old_password: oldPassword,
+        })
         .then((response) => {
           if (response.status === 200) {
             setShowSetPassword(false);
@@ -152,7 +155,7 @@ export default function AuthenticationView({
 
   const onDelete = (user: string) => {
     axios
-      .delete(`users/${user}`)
+      .delete(`users/${encodeURIComponent(user)}`)
       .then((response) => {
         if (response.status === 200) {
           setShowDelete(false);
@@ -185,7 +188,7 @@ export default function AuthenticationView({
     if (user === "admin") return;
 
     axios
-      .put(`users/${user}/role`, { role: newRole })
+      .put(`users/${encodeURIComponent(user)}/role`, { role: newRole })
       .then((response) => {
         if (response.status === 200) {
           setShowRoleChange(false);
@@ -363,7 +366,9 @@ export default function AuthenticationView({
       if (usersToUpdate.length > 0) {
         Promise.all(
           usersToUpdate.map((user) =>
-            axios.put(`users/${user.username}/role`, { role: "viewer" }),
+            axios.put(`users/${encodeURIComponent(user.username)}/role`, {
+              role: "viewer",
+            }),
           ),
         )
           .then(() => {
@@ -690,6 +695,9 @@ export default function AuthenticationView({
           setPasswordError(null);
         }}
         initialError={passwordError}
+        username={
+          selectedUser === profile?.username ? selectedUser : undefined
+        }
         onSave={(password, oldPassword) =>
           onSavePassword(selectedUser!, password, oldPassword)
         }

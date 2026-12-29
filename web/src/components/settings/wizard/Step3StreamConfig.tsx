@@ -252,10 +252,11 @@ export default function Step3StreamConfig({
       setTestingStreams((prev) => new Set(prev).add(stream.id));
 
       try {
-        const response = await axios.get("ffprobe", {
-          params: { paths: stream.url, detailed: true },
-          timeout: 10000,
-        });
+        const response = await axios.post(
+          "ffprobe",
+          { paths: stream.url, detailed: true },
+          { timeout: 10000 },
+        );
 
         let probeData: FfprobeResponse | null = null;
         if (

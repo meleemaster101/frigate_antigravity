@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 from functools import cache
 from typing import Any
 
@@ -229,23 +230,31 @@ def find_config_file() -> str:
 def _write_config(config_file: str, yaml: YAML, config: dict[str, Any]) -> None:
     config_file = os.path.realpath(config_file)
     st = os.stat(config_file)
-    tmp_file = f"{config_file}.tmp"
-    with open(tmp_file, "w") as f:
-        yaml.dump(config, f)
-    os.chmod(tmp_file, st.st_mode)
-
-    with contextlib.suppress(PermissionError):
-        os.chown(tmp_file, st.st_uid, st.st_gid)
-
+    fd, tmp_file = tempfile.mkstemp(
+        dir=os.path.dirname(config_file),
+        prefix=".config.",
+        suffix=".tmp",
+    )
     try:
-        os.replace(tmp_file, config_file)
-    except OSError as e:
-        if e.errno != errno.EBUSY:
-            raise
+        with os.fdopen(fd, "w") as f:
+            os.fchmod(f.fileno(), st.st_mode)
+            with contextlib.suppress(PermissionError):
+                os.fchown(f.fileno(), st.st_uid, st.st_gid)
+            yaml.dump(config, f)
 
-        # a file bind mount can't be renamed over, so write it in place
-        shutil.copyfile(tmp_file, config_file)
-        os.remove(tmp_file)
+        try:
+            os.replace(tmp_file, config_file)
+        except OSError as e:
+            if e.errno != errno.EBUSY:
+                raise
+
+            # a file bind mount can't be renamed over, so write it in place
+            shutil.copyfile(tmp_file, config_file)
+            os.remove(tmp_file)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.remove(tmp_file)
+        raise
 
 
 def migrate_frigate_config(config_file: str):

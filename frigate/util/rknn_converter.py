@@ -10,6 +10,10 @@ import time
 from pathlib import Path
 
 from frigate.const import SUPPORTED_RK_SOCS
+from frigate.util.config import (
+    is_runtime_user_writable,
+    service_is_granular_root,
+)
 from frigate.util.file import FileLock
 
 logger = logging.getLogger(__name__)
@@ -126,7 +130,14 @@ def ensure_torch_dependencies() -> bool:
         # only on sys.path at startup if it already existed
         user_site = site.getusersitepackages()
 
-        if os.path.isdir(user_site) and user_site not in sys.path:
+        if (
+            os.path.isdir(user_site)
+            and user_site not in sys.path
+            and not (
+                service_is_granular_root("frigate")
+                and is_runtime_user_writable(user_site)
+            )
+        ):
             site.addsitedir(user_site)
             importlib.invalidate_caches()
 

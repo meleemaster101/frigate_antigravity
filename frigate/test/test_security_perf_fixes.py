@@ -5,6 +5,7 @@ import os
 import queue
 import shutil
 import tempfile
+import time
 import types
 import unittest
 import zipfile
@@ -40,7 +41,10 @@ class TestSecurityAndPerfHelpers(unittest.TestCase):
     def test_sanitize_ingress_path(self):
         self.assertEqual(_sanitize_ingress_path(""), "")
         self.assertEqual(_sanitize_ingress_path("/frigate"), "/frigate")
-        self.assertEqual(_sanitize_ingress_path("/api/hassio_ingress/abc123/"), "/api/hassio_ingress/abc123")
+        self.assertEqual(
+            _sanitize_ingress_path("/api/hassio_ingress/abc123/"),
+            "/api/hassio_ingress/abc123",
+        )
         self.assertEqual(_sanitize_ingress_path("//evil.com"), "")
         self.assertEqual(_sanitize_ingress_path("https://evil.com"), "")
         self.assertEqual(_sanitize_ingress_path('/a";alert(1);//'), "")
@@ -169,25 +173,78 @@ class TestSecurityAndPerfHttp(BaseTestHttp):
     def setUp(self):
         super().setUp([User, Event, ReviewSegment])
 
-    def test_logout_sanitizes_ingress_path(self):
-        with AuthTestClient(self.create_app()) as client:
-            resp = client.get(
+    def test_logout_sanitizes_ingress_path_and_revokes_token(self):
+        User.insert(
+            username="alice",
+            role="viewer",
+            password_hash="x$1$y$z",
+            notification_tokens=[],
+        ).execute()
+        self.minimal_config["auth"] = {"enabled": True}
+        app = self.create_app()
+        with AuthTestClient(app) as client:
+            # GET /logout must be rejected (404/405) to prevent CSRF logout
+            self.assertIn(client.get("/logout").status_code, (404, 405))
+
+            resp = client.post(
                 "/logout",
                 headers={"x-ingress-path": "//evil.example"},
-                follow_redirects=False,
             )
-            self.assertEqual(resp.status_code, 303)
-            self.assertEqual(resp.headers["location"], "/login")
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.json(), {"success": True, "redirect": "/login"})
 
-            resp_ok = client.get(
+            resp_ok = client.post(
                 "/logout",
                 headers={"x-ingress-path": "/hass/ingress/frigate/"},
-                follow_redirects=False,
             )
-            self.assertEqual(resp_ok.status_code, 303)
+            self.assertEqual(resp_ok.status_code, 200)
             self.assertEqual(
-                resp_ok.headers["location"], "/hass/ingress/frigate/login"
+                resp_ok.json(),
+                {"success": True, "redirect": "/hass/ingress/frigate/login"},
             )
+
+            # GET /logout must not revoke token; POST /logout must revoke it on /auth
+            from fastapi.testclient import TestClient
+
+            from frigate.api.auth import create_encoded_jwt
+
+            token = create_encoded_jwt(
+                "alice", "viewer", int(time.time()) + 20 * 86400, app.jwt_token
+            )
+            with TestClient(app) as raw_client:
+                self.assertEqual(
+                    raw_client.get(
+                        "/auth", cookies={"frigate_token": token}
+                    ).status_code,
+                    202,
+                )
+                raw_client.cookies.clear()
+                self.assertIn(
+                    raw_client.get(
+                        "/logout", cookies={"frigate_token": token}
+                    ).status_code,
+                    (401, 404, 405),
+                )
+                raw_client.cookies.clear()
+                self.assertEqual(
+                    raw_client.get(
+                        "/auth", cookies={"frigate_token": token}
+                    ).status_code,
+                    202,
+                )
+                raw_client.cookies.clear()
+                logout_res = raw_client.post(
+                    "/logout", cookies={"frigate_token": token}
+                )
+                self.assertEqual(logout_res.status_code, 200)
+                self.assertIn("frigate_token", logout_res.headers.get("set-cookie", ""))
+                raw_client.cookies.clear()
+                self.assertEqual(
+                    raw_client.get(
+                        "/auth", cookies={"frigate_token": token}
+                    ).status_code,
+                    401,
+                )
 
     def test_auth_malformed_server_port_does_not_500(self):
         self.minimal_config["auth"] = {"enabled": True}
@@ -247,7 +304,9 @@ class TestSecurityAndPerfHttp(BaseTestHttp):
             self.assertEqual(dup_r.status_code, 200)
 
             alice = User.get(User.username == "alice")
-            self.assertEqual(len(alice.notification_tokens), MAX_NOTIFICATION_TOKENS_PER_USER)
+            self.assertEqual(
+                len(alice.notification_tokens), MAX_NOTIFICATION_TOKENS_PER_USER
+            )
             self.assertEqual(alice.notification_tokens[-1]["keys"]["p256dh"], "k2")
 
     def test_delete_classification_model_rejects_reserved_dirs(self):

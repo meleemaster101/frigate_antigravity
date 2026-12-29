@@ -35,7 +35,8 @@ export function ApiProvider({ children, options }: ApiProviderType) {
             [401, 302, 307].includes(error.response.status)
           ) {
             // redirect to the login page if not already there
-            const loginPage = error.response.headers.get("location") ?? "login";
+            const loginPage =
+              error.response.headers.get("location") ?? `${baseUrl}login`;
             if (window.location.href !== loginPage && !isRedirectingToLogin()) {
               setRedirectingToLogin(true);
               window.location.href = getLoginUrl(loginPage);

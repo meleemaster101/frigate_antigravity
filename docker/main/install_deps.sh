@@ -193,7 +193,13 @@ apt-get autoremove --purge -y
 rm -rf /var/lib/apt/lists/*
 
 # Install yq, for frigate-prepare and go2rtc echo source
+declare -A yq_checksums=(
+    ["amd64"]="0ffc35320180d4911bc3a772934da508715e08af444cb33d4d43660065e25bcc"
+    ["arm64"]="3c21630fda217239a5b7d718d08f08e02503098230b3abd49195d315a6dcfe45"
+)
+yq_arch="$(dpkg --print-architecture)"
 curl -fsSL \
-    "https://github.com/mikefarah/yq/releases/download/v4.48.2/yq_linux_$(dpkg --print-architecture)" \
+    "https://github.com/mikefarah/yq/releases/download/v4.48.2/yq_linux_${yq_arch}" \
     --output /usr/local/bin/yq
+echo "${yq_checksums[${yq_arch}]}  /usr/local/bin/yq" | sha256sum -c -
 chmod +x /usr/local/bin/yq

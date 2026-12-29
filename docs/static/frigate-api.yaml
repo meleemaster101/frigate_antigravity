@@ -106,15 +106,15 @@ paths:
         - frigateUserAuth: []
       x-required-role: any
   /logout:
-    get:
+    post:
       tags:
         - Auth
       summary: Logout user
       description: |-
         **Access:** Public — no authentication required.
 
-        Logs out the current user by clearing the session cookie. After logout, subsequent requests will require re-authentication.
-      operationId: logout_logout_get
+        Logs out the current user by revoking the presented session token server-side and clearing the session cookie. After logout, subsequent requests will require re-authentication.
+      operationId: logout_logout_post
       responses:
         '200':
           description: Successful Response
@@ -393,7 +393,7 @@ paths:
       description: |-
         **Access:** Any authenticated user.
 
-        Verifies a 6-digit TOTP code against the pending setup secret, activates 2FA, and returns one-time recovery codes.
+        Verifies a 6-digit TOTP code against the pending setup secret, activates 2FA, revokes older sessions, and returns one-time recovery codes.
       operationId: enable_totp_users__username__totp_enable_post
       parameters:
         - name: username
@@ -431,7 +431,7 @@ paths:
       description: |-
         **Access:** Any authenticated user.
 
-        Disables TOTP 2FA for a user. Self-disable requires the user's current password and a valid TOTP or recovery code. Admins may reset another user's 2FA without those credentials.
+        Disables TOTP 2FA for a user and revokes older sessions. Self-disable requires the user's current password and a valid TOTP or recovery code. Admins may reset another user's 2FA without those credentials.
       operationId: disable_totp_users__username__totp_disable_post
       parameters:
         - name: username
@@ -570,6 +570,14 @@ paths:
             type: string
             default: ''
             title: Src
+      requestBody:
+        content:
+          application/json:
+            schema:
+              anyOf:
+                - $ref: '#/components/schemas/Go2RtcStreamPutBody'
+                - type: 'null'
+              title: Body
       responses:
         '200':
           description: Successful Response
@@ -650,6 +658,33 @@ paths:
         - frigateAdminAuth: []
       x-required-role: admin
   /ffprobe:
+    post:
+      tags:
+        - Camera
+      summary: Ffprobe Post
+      operationId: ffprobe_post_ffprobe_post
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FfprobeBody'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      security:
+        - frigateAdminAuth: []
+      x-required-role: admin
+      description: '**Access:** Admin role required.'
     get:
       tags:
         - Camera
@@ -722,6 +757,33 @@ paths:
         - frigateAdminAuth: []
       x-required-role: admin
   /ffprobe/snapshot:
+    post:
+      tags:
+        - Camera
+      summary: Ffprobe Snapshot Post
+      operationId: ffprobe_snapshot_post_ffprobe_snapshot_post
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FfprobeSnapshotBody'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      security:
+        - frigateAdminAuth: []
+      x-required-role: admin
+      description: '**Access:** Admin role required.'
     get:
       tags:
         - Camera
@@ -762,6 +824,33 @@ paths:
         - frigateAdminAuth: []
       x-required-role: admin
   /reolink/detect:
+    post:
+      tags:
+        - Camera
+      summary: Reolink Detect Post
+      operationId: reolink_detect_post_reolink_detect_post
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReolinkDetectBody'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      security:
+        - frigateAdminAuth: []
+      x-required-role: admin
+      description: '**Access:** Admin role required.'
     get:
       tags:
         - Camera
@@ -812,6 +901,36 @@ paths:
         - frigateAdminAuth: []
       x-required-role: admin
   /onvif/probe:
+    post:
+      tags:
+        - Camera
+      summary: Probe ONVIF device
+      description: |-
+        **Access:** Admin role required.
+
+        Probe an ONVIF device using credentials in the JSON request body so passwords are not logged in URL query strings.
+      operationId: onvif_probe_post_onvif_probe_post
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OnvifProbeBody'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      security:
+        - frigateAdminAuth: []
+      x-required-role: admin
     get:
       tags:
         - Camera
@@ -9193,6 +9312,30 @@ components:
                 "john_doe": ["face1.webp", "face2.jpg"],
                 "jane_smith": ["face3.png"]
             }
+    FfprobeBody:
+      properties:
+        paths:
+          type: string
+          title: Paths
+          default: ''
+        detailed:
+          type: boolean
+          title: Detailed
+          default: false
+      type: object
+      title: FfprobeBody
+    FfprobeSnapshotBody:
+      properties:
+        url:
+          type: string
+          title: Url
+          default: ''
+        timeout:
+          type: integer
+          title: Timeout
+          default: 10
+      type: object
+      title: FfprobeSnapshotBody
     GenAIProbeBody:
       properties:
         provider:
@@ -9283,6 +9426,14 @@ components:
         - success
         - message
       title: GenericResponse
+    Go2RtcStreamPutBody:
+      properties:
+        src:
+          type: string
+          title: Src
+          default: ''
+      type: object
+      title: Go2RtcStreamPutBody
     HTTPValidationError:
       properties:
         detail:
@@ -9577,6 +9728,34 @@ components:
       required:
         - id
       title: NoticeIdBody
+    OnvifProbeBody:
+      properties:
+        host:
+          type: string
+          title: Host
+          default: ''
+        port:
+          type: integer
+          title: Port
+          default: 80
+        username:
+          type: string
+          title: Username
+          default: ''
+        password:
+          type: string
+          title: Password
+          default: ''
+        test:
+          type: boolean
+          title: Test
+          default: false
+        auth_type:
+          type: string
+          title: Auth Type
+          default: basic
+      type: object
+      title: OnvifProbeBody
     PlaybackSourceEnum:
       type: string
       enum:
@@ -9630,6 +9809,22 @@ components:
       required:
         - new_name
       title: RenameFaceBody
+    ReolinkDetectBody:
+      properties:
+        host:
+          type: string
+          title: Host
+          default: ''
+        username:
+          type: string
+          title: Username
+          default: ''
+        password:
+          type: string
+          title: Password
+          default: ''
+      type: object
+      title: ReolinkDetectBody
     ReviewActivityMotionResponse:
       properties:
         start_time:

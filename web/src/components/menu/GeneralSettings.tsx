@@ -37,8 +37,9 @@ import {
   useTheme,
 } from "@/context/theme-provider";
 import { IoColorPalette } from "react-icons/io5";
-import { useMemo, useState } from "react";
+import { useContext, useMemo, useState } from "react";
 import { useRestart } from "@/api/ws";
+import { AuthContext } from "@/context/auth-context";
 import {
   Tooltip,
   TooltipContent,
@@ -93,11 +94,11 @@ export default function GeneralSettings({
 }: GeneralSettingsProps) {
   const { t } = useTranslation(["common", "views/settings"]);
   const { getLocaleDocUrl } = useDocDomain();
+  const { logout } = useContext(AuthContext);
   const { data: profile, mutate: mutateProfile } = useSWR("profile");
   const { data: config } = useSWR<FrigateConfig>("config");
   const { data: profilesData, mutate: updateProfiles } =
     useSWR<ProfilesApiResponse>("profiles");
-  const logoutUrl = config?.proxy?.logout_url || "/api/logout";
 
   const hasChatAgent = useMemo(
     () =>
@@ -190,7 +191,7 @@ export default function GeneralSettings({
     if (!profile?.username || profile.username === "anonymous") return;
     setIsPasswordLoading(true);
     axios
-      .put(`users/${profile.username}/password`, {
+      .put(`users/${encodeURIComponent(profile.username)}/password`, {
         password,
         old_password: oldPassword,
       })
@@ -337,11 +338,10 @@ export default function GeneralSettings({
                       : "flex items-center p-2 text-sm"
                   }
                   aria-label={t("menu.user.logout", { ns: "common" })}
+                  onClick={() => void logout(config?.proxy?.logout_url)}
                 >
-                  <a className="flex" href={logoutUrl}>
-                    <LuLogOut className="mr-2 size-4" />
-                    <span>{t("menu.user.logout", { ns: "common" })}</span>
-                  </a>
+                  <LuLogOut className="mr-2 size-4" />
+                  <span>{t("menu.user.logout", { ns: "common" })}</span>
                 </MenuItem>
               </div>
             )}
@@ -769,7 +769,11 @@ export default function GeneralSettings({
               {t("menu.help")}
             </DropdownMenuLabel>
             <DropdownMenuSeparator />
-            <a href={getLocaleDocUrl("/")} target="_blank">
+            <a
+              href={getLocaleDocUrl("/")}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
               <MenuItem
                 className={
                   isDesktop ? "cursor-pointer" : "flex items-center p-2 text-sm"
@@ -783,6 +787,7 @@ export default function GeneralSettings({
             <a
               href="https://github.com/blakeblackshear/frigate"
               target="_blank"
+              rel="noopener noreferrer"
             >
               <MenuItem
                 className={

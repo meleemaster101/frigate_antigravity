@@ -27,10 +27,12 @@ export PATH="/usr/lib/ccache:$PATH"
 
 mkdir /tmp/nginx
 wget -nv https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz
+echo "2565b5c837050e958f70fb0f73c48e2bca4542ad349fd356f46fb0c72610bc6e  nginx-${NGINX_VERSION}.tar.gz" | sha256sum -c -
 tar -zxf nginx-${NGINX_VERSION}.tar.gz -C /tmp/nginx --strip-components=1
 rm nginx-${NGINX_VERSION}.tar.gz
 mkdir /tmp/nginx-vod-module
 wget -nv https://github.com/dio-az/nginx-vod-module/archive/refs/tags/${VOD_MODULE_VERSION}.tar.gz
+echo "d0b48d7f90a113e7082c2ac48ebb50346763d7b793c4c5c440ade60373eaa86e  ${VOD_MODULE_VERSION}.tar.gz" | sha256sum -c -
 tar -zxf ${VOD_MODULE_VERSION}.tar.gz -C /tmp/nginx-vod-module --strip-components=1
 rm ${VOD_MODULE_VERSION}.tar.gz
     # Patch MAX_CLIPS to allow more clips to be added than the default 128
@@ -53,11 +55,13 @@ EOF
 
 mkdir /tmp/ngx_devel_kit
 wget https://github.com/vision5/ngx_devel_kit/archive/refs/tags/${NGX_DEVEL_KIT_VERSION}.tar.gz
+echo "faa2fcd5168b10764d35081356511d5f84db5c526a1aa4b6add2db94b6853b2b  ${NGX_DEVEL_KIT_VERSION}.tar.gz" | sha256sum -c -
 tar -zxf ${NGX_DEVEL_KIT_VERSION}.tar.gz -C /tmp/ngx_devel_kit --strip-components=1
 rm ${NGX_DEVEL_KIT_VERSION}.tar.gz
 
 mkdir /tmp/nginx-set-misc-module
 wget https://github.com/openresty/set-misc-nginx-module/archive/refs/tags/${SET_MISC_MODULE_VERSION}.tar.gz
+echo "cd5e2cc834bcfa30149e7511f2b5a2183baf0b70dc091af717a89a64e44a2985  ${SET_MISC_MODULE_VERSION}.tar.gz" | sha256sum -c -
 tar -zxf ${SET_MISC_MODULE_VERSION}.tar.gz -C /tmp/nginx-set-misc-module --strip-components=1
 rm ${SET_MISC_MODULE_VERSION}.tar.gz
 

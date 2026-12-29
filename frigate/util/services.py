@@ -1377,9 +1377,36 @@ def apply_go2rtc_ffmpeg_config(
     return restricted
 
 
+_FFPROBE_PROTOCOL_WHITELIST = (
+    "file,crypto,data,rtp,udp,tcp,rtsp,rtsps,http,https,tls,rtmp,rtmps"
+)
+
+_LOG_USERPASS_RE = re.compile(
+    r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@?#]+):([^/\s@?#]+)@"
+)
+_LOG_QUERY_SECRET_RE = re.compile(
+    r"([?&](?:password|passwd|pwd|pass|src|api_key|apikey|token|secret)=)([^&\s\"']+)",
+    re.IGNORECASE,
+)
+
+
+def redact_log_credentials(text: str) -> str:
+    """Scrub embedded URL credentials and sensitive query parameters from logs."""
+    redacted = _LOG_USERPASS_RE.sub(r"\1*:*@", text)
+    redacted = _LOG_QUERY_SECRET_RE.sub(r"\1***", redacted)
+    return redacted
+
+
 def ffprobe_stream(ffmpeg, path: str, detailed: bool = False) -> sp.CompletedProcess:
     """Run ffprobe on stream."""
     clean_path = escape_special_characters(path)
+    if not clean_path or clean_path.startswith("-"):
+        return sp.CompletedProcess(
+            args=[ffmpeg.ffprobe_path],
+            returncode=1,
+            stdout=b"",
+            stderr=b"Invalid stream path",
+        )
 
     # Base entries that are always included
     stream_entries = "codec_type,codec_long_name,width,height,bit_rate,duration,display_aspect_ratio,avg_frame_rate"
@@ -1396,6 +1423,8 @@ def ffprobe_stream(ffmpeg, path: str, detailed: bool = False) -> sp.CompletedPro
         if rtsp_transport:
             cmd += ["-rtsp_transport", rtsp_transport]
         cmd += [
+            "-protocol_whitelist",
+            _FFPROBE_PROTOCOL_WHITELIST,
             "-timeout",
             "1000000",
             "-print_format",
@@ -1405,7 +1434,7 @@ def ffprobe_stream(ffmpeg, path: str, detailed: bool = False) -> sp.CompletedPro
         ]
         if detailed and format_entries:
             cmd.extend(["-show_entries", f"format={format_entries}"])
-        cmd.extend(["-loglevel", "error", clean_path])
+        cmd.extend(["-loglevel", "error", "-i", clean_path])
         try:
             return sp.run(cmd, capture_output=True, timeout=6)
         except sp.TimeoutExpired as e:
@@ -1532,10 +1561,14 @@ async def analyze_record_keyframes(
     than a false all-clear.
     """
     clean_url = escape_special_characters(url)
+    if not clean_url or clean_url.startswith("-"):
+        return classify_keyframe_gaps([], segment_time)
     cmd = [
         ffmpeg.ffprobe_path,
         "-v",
         "error",
+        "-protocol_whitelist",
+        _FFPROBE_PROTOCOL_WHITELIST,
         "-select_streams",
         "v:0",
         "-read_intervals",
@@ -1544,6 +1577,7 @@ async def analyze_record_keyframes(
         "packet=pts_time,flags",
         "-of",
         "csv=p=0",
+        "-i",
         clean_url,
     ]
 
@@ -1662,10 +1696,14 @@ async def get_video_properties(
         ffprobe reports the codec name directly, so fourcc and
         video_codec are the same value on this path.
         """
+        if not url or url.startswith("-"):
+            return False, 0, 0, None, None, -1, None, None, None
         cmd = [ffmpeg.ffprobe_path]
         if rtsp_transport:
             cmd += ["-rtsp_transport", rtsp_transport]
         cmd += [
+            "-protocol_whitelist",
+            _FFPROBE_PROTOCOL_WHITELIST,
             "-rw_timeout",
             "5000000",
             "-v",
@@ -1674,6 +1712,7 @@ async def get_video_properties(
             "json",
             "-show_format",
             "-show_streams",
+            "-i",
             url,
         ]
         proc = None
@@ -1912,7 +1951,7 @@ def process_logs(
     repeat_count = 0
 
     for raw_line in contents.splitlines():
-        clean_line = raw_line.strip()
+        clean_line = redact_log_credentials(raw_line.strip())
 
         if len(clean_line) < 10:
             continue

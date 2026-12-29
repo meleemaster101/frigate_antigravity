@@ -88,6 +88,7 @@ from frigate.util.services import (
     find_restricted_go2rtc_stream_changes,
     get_nvidia_driver_info,
     process_logs,
+    redact_log_credentials,
     restart_frigate,
     vainfo_hwaccel,
 )
@@ -1400,7 +1401,7 @@ async def logs(
         try:
             async with aiofiles.open(service_location) as file:
                 contents = await file.read()
-            return JSONResponse(jsonable_encoder(contents))
+            return JSONResponse(jsonable_encoder(redact_log_credentials(contents)))
         except FileNotFoundError as e:
             logger.error(e)
             return JSONResponse(

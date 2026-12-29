@@ -1,11 +1,13 @@
 """Handle sending notifications for Frigate via Firebase."""
 
+import contextlib
 import datetime
 import ipaddress
 import json
 import logging
 import os
 import queue
+import socket
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -17,7 +19,12 @@ from urllib.parse import urlparse
 import requests
 from py_vapid import Vapid01
 from pywebpush import WebPusher
+from requests.adapters import HTTPAdapter
 from titlecase import titlecase
+from urllib3.connection import HTTPSConnection
+from urllib3.connectionpool import HTTPSConnectionPool
+from urllib3.poolmanager import PoolManager
+from urllib3.util import connection as urllib3_connection
 
 from frigate.comms.base_communicator import Communicator
 from frigate.comms.config_updater import ConfigSubscriber
@@ -111,11 +118,71 @@ def validate_push_endpoint(endpoint: Any) -> str | None:
     return None
 
 
-class _NoRedirectSession(requests.Session):
-    """Session that never follows redirects.
+def _resolve_and_verify_global_ip(hostname: str, port: int) -> str:
+    """Resolve hostname and require every returned address to be globally routable."""
+    infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    if not infos:
+        raise OSError(f"Unable to resolve push endpoint host {hostname!r}")
 
-    A push endpoint could otherwise redirect the send to an internal URL.
+    first_ip: str | None = None
+    for info in infos:
+        raw_ip = info[4][0]
+        # Strip IPv6 zone identifier if present
+        addr_str = raw_ip.split("%", 1)[0]
+        addr = ipaddress.ip_address(addr_str)
+        if not addr.is_global:
+            raise ValueError(
+                f"Push endpoint host {hostname!r} resolves to non-global address {addr_str}"
+            )
+        if first_ip is None:
+            first_ip = raw_ip
+
+    assert first_ip is not None
+    return first_ip
+
+
+class _GlobalIPHTTPSConnection(HTTPSConnection):
+    """HTTPSConnection that validates resolved IPs are global and pins the connect IP."""
+
+    def _new_conn(self) -> socket.socket:
+        pinned_ip = _resolve_and_verify_global_ip(self._dns_host, self.port)
+        return urllib3_connection.create_connection(
+            (pinned_ip, self.port),
+            self.timeout,
+            source_address=self.source_address,
+            socket_options=self.socket_options,
+        )
+
+
+class _GlobalIPHTTPSConnectionPool(HTTPSConnectionPool):
+    ConnectionCls = _GlobalIPHTTPSConnection
+
+
+class _GlobalIPHTTPSAdapter(HTTPAdapter):
+    """HTTPAdapter using connect-time global IP validation for HTTPS connections."""
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        self.poolmanager = PoolManager(
+            num_pools=connections,
+            maxsize=maxsize,
+            block=block,
+            **pool_kwargs,
+        )
+        self.poolmanager.pool_classes_by_scheme = {
+            **self.poolmanager.pool_classes_by_scheme,
+            "https": _GlobalIPHTTPSConnectionPool,
+        }
+
+
+class _NoRedirectSession(requests.Session):
+    """Session that never follows redirects and blocks non-global push targets.
+
+    A push endpoint could otherwise redirect or DNS-rebind to an internal URL.
     """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.mount("https://", _GlobalIPHTTPSAdapter())
 
     def request(self, *args: Any, **kwargs: Any) -> requests.Response:
         kwargs["allow_redirects"] = False
@@ -135,8 +202,6 @@ def _build_web_pushers(user: str, subs: list[dict[str, Any]]) -> list[WebPusher]
     pushers: list[WebPusher] = []
 
     for sub in subs:
-        # Stored rows may predate registration validation, so only skip the
-        # endpoints that would break building the VAPID audience
         endpoint = sub.get("endpoint") if isinstance(sub, dict) else None
 
         if not isinstance(endpoint, str):
@@ -146,13 +211,22 @@ def _build_web_pushers(user: str, subs: list[dict[str, Any]]) -> list[WebPusher]
             continue
 
         try:
-            hostname = urlparse(endpoint).hostname or ""
+            parsed = urlparse(endpoint)
         except ValueError:
             logger.warning(
                 "Skipping notification subscription for %s: unparsable endpoint", user
             )
             continue
 
+        if parsed.scheme != "https":
+            logger.warning(
+                "Skipping notification subscription for %s: unsupported endpoint scheme %r",
+                user,
+                parsed.scheme,
+            )
+            continue
+
+        hostname = parsed.hostname or ""
         if "" in hostname.split("."):
             logger.warning(
                 "Skipping notification subscription for %s: invalid endpoint host %r",
@@ -204,7 +278,10 @@ class WebPushClient(Communicator):
             logger.warning("Email must be provided for push notifications to be sent.")
 
         # Pull keys from PEM or generate if they do not exist
-        self.vapid = Vapid01.from_file(os.path.join(CONFIG_DIR, "notifications.pem"))
+        vapid_path = os.path.join(CONFIG_DIR, "notifications.pem")
+        self.vapid = Vapid01.from_file(vapid_path)
+        with contextlib.suppress(OSError):
+            os.chmod(vapid_path, 0o600)
 
         users: Iterator[dict[str, Any]] = (
             User.select(User.username, User.notification_tokens).dicts().iterator()
@@ -730,6 +807,15 @@ class WebPushClient(Communicator):
             self.config.cameras[camera], "friendly_name", None
         ) or titlecase(camera.replace("_", " "))
 
+        has_cooldown = (
+            hasattr(self, "last_notification_time")
+            and hasattr(self, "last_camera_notification_time")
+            and getattr(self.config, "notifications", None) is not None
+            and getattr(self.config.cameras[camera], "notifications", None) is not None
+        )
+        if has_cooldown and self._within_cooldown(camera):
+            return
+
         self.check_registrations()
 
         text: str = payload.get("message") or payload.get("reasoning", "")
@@ -738,7 +824,19 @@ class WebPushClient(Communicator):
 
         logger.debug(f"Sending camera monitoring push notification for {camera_name}")
 
-        for user in self.web_pushers:
+        target_username = payload.get("username")
+        if target_username:
+            recipients = (
+                [target_username] if target_username in self.web_pushers else []
+            )
+        else:
+            recipients = list(self.web_pushers.keys())
+
+        if not recipients:
+            return
+
+        sent_any = False
+        for user in recipients:
             if not self._user_has_camera_access(user, camera):
                 logger.debug(
                     "Skipping notification for user %s - no access to camera %s",
@@ -753,7 +851,12 @@ class WebPushClient(Communicator):
                 title=title,
                 message=message,
             )
+            sent_any = True
 
+        if has_cooldown and sent_any:
+            current_time = time.monotonic()
+            self.last_camera_notification_time[camera] = current_time
+            self.last_notification_time = current_time
         self.cleanup_registrations()
 
     def stop(self) -> None:

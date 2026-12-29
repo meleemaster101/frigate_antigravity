@@ -59,10 +59,11 @@ export default function Step2ProbeOrSnapshot({
       setStatus?: (s: string) => void,
     ): Promise<TestResult> => {
       try {
-        const probeResponse = await axios.get("ffprobe", {
-          params: { paths: uri, detailed: true },
-          timeout: 10000,
-        });
+        const probeResponse = await axios.post(
+          "ffprobe",
+          { paths: uri, detailed: true },
+          { timeout: 10000 },
+        );
 
         let probeData: FfprobeResponse | null = null;
         if (
@@ -131,11 +132,14 @@ export default function Step2ProbeOrSnapshot({
             setStatus(t("cameraWizard.step2.testing.fetchingSnapshot"));
           }
           try {
-            const snapshotResponse = await axios.get("ffprobe/snapshot", {
-              params: { url: uri },
-              responseType: "blob",
-              timeout: 10000,
-            });
+            const snapshotResponse = await axios.post(
+              "ffprobe/snapshot",
+              { url: uri },
+              {
+                responseType: "blob",
+                timeout: 10000,
+              },
+            );
             const snapshotBlob = snapshotResponse.data;
             snapshotBase64 = await new Promise<string>((resolve) => {
               const reader = new FileReader();
@@ -184,8 +188,9 @@ export default function Step2ProbeOrSnapshot({
     setProbeResult(null);
 
     try {
-      const response = await axios.get("/onvif/probe", {
-        params: {
+      const response = await axios.post(
+        "/onvif/probe",
+        {
           host: wizardData.host,
           port: wizardData.onvifPort ?? 80,
           username: wizardData.username || "",
@@ -193,8 +198,8 @@ export default function Step2ProbeOrSnapshot({
           test: false,
           auth_type: wizardData.useDigestAuth ? "digest" : "basic",
         },
-        timeout: 30000,
-      });
+        { timeout: 30000 },
+      );
 
       if (response.data && response.data.success) {
         setProbeResult(response.data);

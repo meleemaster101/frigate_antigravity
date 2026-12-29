@@ -171,10 +171,16 @@ def _load_or_create_totp_key() -> bytes | None:
 
 
 def encrypt_totp_secret(secret: str) -> str:
-    """Encrypt a TOTP secret with the dedicated Fernet key if available."""
+    """Encrypt a TOTP secret with the dedicated Fernet key.
+
+    Fails closed if the key cannot be loaded or created so 2FA secrets are never
+    stored in plaintext.
+    """
     key = _load_or_create_totp_key()
     if key is None:
-        return secret
+        raise RuntimeError(
+            "TOTP encryption key is unavailable; refusing to store unencrypted TOTP secret"
+        )
     token = Fernet(key).encrypt(secret.encode("ascii")).decode("ascii")
     return f"{TOTP_ENCRYPTED_PREFIX}{token}"
 
@@ -316,3 +322,67 @@ class TotpAttemptTracker:
     def reset(self, username: str) -> None:
         with self._lock:
             self._attempts.pop(username, None)
+
+
+class ConsumedChallengeStore:
+    """Thread-safe bounded store of consumed single-use TOTP challenge nonces."""
+
+    def __init__(self, max_entries: int = 10000) -> None:
+        self._lock = threading.Lock()
+        self._max_entries = max_entries
+        self._consumed: dict[str, int] = {}
+
+    def _prune(self, now: int) -> None:
+        expired = [jti for jti, exp in self._consumed.items() if exp <= now]
+        for jti in expired:
+            del self._consumed[jti]
+
+    def consume(self, jti: str, exp: int, now: float | None = None) -> bool:
+        """Mark jti as consumed. Returns True only if not previously consumed."""
+        if not jti:
+            return False
+        ts = int(time.time() if now is None else now)
+        with self._lock:
+            self._prune(ts)
+            if jti in self._consumed:
+                return False
+            while len(self._consumed) >= self._max_entries:
+                oldest = next(iter(self._consumed))
+                del self._consumed[oldest]
+            self._consumed[jti] = exp
+            return True
+
+
+class RevokedTokenStore:
+    """Thread-safe bounded store of revoked JWT SHA-256 digests until expiry."""
+
+    def __init__(self, max_entries: int = 10000) -> None:
+        self._lock = threading.Lock()
+        self._max_entries = max_entries
+        self._revoked: dict[str, int] = {}
+
+    def _prune(self, now: int) -> None:
+        expired = [digest for digest, exp in self._revoked.items() if exp <= now]
+        for digest in expired:
+            del self._revoked[digest]
+
+    def revoke(self, token_digest: str, exp: int, now: float | None = None) -> None:
+        if not token_digest:
+            return
+        ts = int(time.time() if now is None else now)
+        if exp <= ts:
+            return
+        with self._lock:
+            self._prune(ts)
+            while len(self._revoked) >= self._max_entries:
+                oldest = next(iter(self._revoked))
+                del self._revoked[oldest]
+            self._revoked[token_digest] = exp
+
+    def is_revoked(self, token_digest: str, now: float | None = None) -> bool:
+        if not token_digest:
+            return False
+        ts = int(time.time() if now is None else now)
+        with self._lock:
+            self._prune(ts)
+            return token_digest in self._revoked

@@ -1,3 +1,5 @@
+from urllib.parse import urlparse
+
 from pydantic import Field, field_validator
 
 from frigate.util.env import EnvString
@@ -51,6 +53,20 @@ class ProxyConfig(FrigateBaseModel):
         title="Separator character",
         description="Character used to split multiple values provided in proxy headers.",
     )
+
+    @field_validator("logout_url")
+    @classmethod
+    def validate_logout_url(cls, v: str | None) -> str | None:
+        if v is None or v == "":
+            return v
+        if v.startswith("/") and not v.startswith("//"):
+            return v
+        parsed = urlparse(v)
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            return v
+        raise ValueError(
+            "logout_url must be an http://, https://, or single-leading-slash relative URL"
+        )
 
     @field_validator("default_role", mode="before")
     @classmethod

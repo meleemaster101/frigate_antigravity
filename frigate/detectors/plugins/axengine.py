@@ -1,15 +1,16 @@
 import logging
 import os.path
 import re
-import urllib.request
 from typing import Literal
 
+import requests
 from pydantic import ConfigDict
 
 from frigate.const import MODEL_CACHE_DIR
 from frigate.detectors.detection_api import DetectionApi
 from frigate.detectors.detector_config import BaseDetectorConfig, ModelTypeEnum
 from frigate.util.model import post_process_yolo
+from frigate.util.path import safe_join
 from frigate.util.runtime_deps import Artifact, ArtifactKind, RuntimeManifest
 
 logger = logging.getLogger(__name__)
@@ -33,7 +34,7 @@ AXENGINE_MANIFEST = RuntimeManifest(
 )
 
 supported_models = {
-    ModelTypeEnum.yologeneric: "frigate-yolov9-.*$",
+    ModelTypeEnum.yologeneric: r"^frigate-yolov9-[A-Za-z0-9_.-]+$",
 }
 
 model_cache_dir = os.path.join(MODEL_CACHE_DIR, "axengine_cache/")
@@ -82,13 +83,17 @@ class Axengine(DetectionApi):
         model_matched = False
 
         for model_type, pattern in supported_models.items():
-            if re.match(pattern, model_path):
+            if re.fullmatch(pattern, model_path) and ".." not in model_path:
                 model_matched = True
                 model_props["model_type"] = model_type
 
         if model_matched:
-            model_props["filename"] = model_path + ".axmodel"
-            model_props["path"] = model_cache_dir + model_props["filename"]
+            filename = model_path + ".axmodel"
+            safe_path = safe_join(model_cache_dir, filename)
+            if safe_path is None:
+                raise ValueError(f"Invalid model path: {model_path}")
+            model_props["filename"] = filename
+            model_props["path"] = safe_path
 
             if not os.path.isfile(model_props["path"]):
                 self.download_model(model_props["filename"])
@@ -100,14 +105,24 @@ class Axengine(DetectionApi):
         return model_props
 
     def download_model(self, filename):
+        dest = safe_join(model_cache_dir, filename)
+        if dest is None:
+            raise ValueError(f"Invalid model filename: {filename}")
         if not os.path.isdir(model_cache_dir):
-            os.mkdir(model_cache_dir)
+            os.makedirs(model_cache_dir, exist_ok=True)
 
-        HF_ENDPOINT = os.environ.get("HF_ENDPOINT", "https://huggingface.co")
-        urllib.request.urlretrieve(
-            f"{HF_ENDPOINT}/AXERA-TECH/frigate-resource/resolve/axmodel/{filename}",
-            model_cache_dir + filename,
+        HF_ENDPOINT = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip(
+            "/"
         )
+        url = f"{HF_ENDPOINT}/AXERA-TECH/frigate-resource/resolve/axmodel/{filename}"
+        tmp_path = f"{dest}.part"
+        with requests.get(url, stream=True, timeout=30) as resp:
+            resp.raise_for_status()
+            with open(tmp_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if chunk:
+                        f.write(chunk)
+        os.replace(tmp_path, dest)
 
     def detect_raw(self, tensor_input):
         results = None

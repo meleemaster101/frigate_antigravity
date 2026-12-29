@@ -126,12 +126,10 @@ export default function SetPasswordDialog({
 
   // Reset form and visibility toggles when dialog opens/closes
   useEffect(() => {
-    if (show) {
-      form.reset();
-      setShowOldPassword(false);
-      setShowPasswordVisible(false);
-      setShowConfirmPassword(false);
-    }
+    form.reset();
+    setShowOldPassword(false);
+    setShowPasswordVisible(false);
+    setShowConfirmPassword(false);
   }, [show, form]);
 
   // Handle backend errors

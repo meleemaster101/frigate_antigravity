@@ -12,9 +12,19 @@ from typing import Annotated, Any
 from pydantic import AfterValidator, ValidationInfo
 from ruamel.yaml import YAML, YAMLError
 
-from frigate.const import CONFIG_DIR
+from frigate.const import (
+    CONFIG_DIR,
+    JWT_SECRET_ENV_VAR,
+    TOTP_ENCRYPTION_KEY_ENV_VAR,
+)
 
 logger = logging.getLogger(__name__)
+
+# Internal cryptographic secrets read directly from env/secrets by auth and TOTP
+# modules; never expose them to {FRIGATE_*} config template substitution.
+_EXCLUDED_ENV_VARS = frozenset(
+    {JWT_SECRET_ENV_VAR, TOTP_ENCRYPTION_KEY_ENV_VAR, "FRIGATE_IPC_HMAC_KEY"}
+)
 
 
 class UnknownVariableError(ValueError):
@@ -324,7 +334,7 @@ def substitute_frigate_vars(value: str) -> str:
                     and value[ident_match.end()] == "}"
                 ):
                     key = ident_match.group(0)
-                    if key not in env_vars:
+                    if key in _EXCLUDED_ENV_VARS or key not in env_vars:
                         raise UnknownVariableError(
                             f"{key} is not defined in the environment, "
                             "secrets.yaml, or the environment_vars config"

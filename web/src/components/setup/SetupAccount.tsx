@@ -52,7 +52,9 @@ export default function SetupAccount({
     (password: string) => {
       setPasswordSaving(true);
       axios
-        .put(`users/${adminUsername}/password`, { password })
+        .put(`users/${encodeURIComponent(adminUsername)}/password`, {
+          password,
+        })
         .then(() => {
           setShowPassword(false);
           setPasswordError(null);
