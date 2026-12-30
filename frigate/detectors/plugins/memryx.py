@@ -45,6 +45,7 @@ def _safe_extract_zip(zip_ref: zipfile.ZipFile, dest_dir: str) -> None:
 
 
 DETECTOR_KEY = "memryx"
+_MAX_MODEL_ZIP_BYTES = 512 * 1024 * 1024
 
 # The MemryX SDK is installed at first start rather than shipped in the image.
 # The release archive holds the python package with its compiled extensions
@@ -368,10 +369,17 @@ class MemryXDetector(DetectionApi):
                             fd, tmp_path = tempfile.mkstemp(
                                 dir=self.cache_dir, suffix=".zip.part"
                             )
+                            total = 0
                             with os.fdopen(fd, "wb") as tmp_file:
                                 for chunk in response.iter_content(chunk_size=8192):
-                                    if chunk:
-                                        tmp_file.write(chunk)
+                                    if not chunk:
+                                        continue
+                                    total += len(chunk)
+                                    if total > _MAX_MODEL_ZIP_BYTES:
+                                        raise ValueError(
+                                            f"Downloaded model exceeds {_MAX_MODEL_ZIP_BYTES} bytes"
+                                        )
+                                    tmp_file.write(chunk)
                         os.replace(tmp_path, zip_path)
                         tmp_path = None
                     finally:

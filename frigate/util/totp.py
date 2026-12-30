@@ -19,6 +19,7 @@ from frigate.const import (
     PASSWORD_HASH_ALGORITHM,
     TOTP_ENCRYPTION_KEY_ENV_VAR,
 )
+from frigate.util.ownership import chown_to_runtime
 
 logger = logging.getLogger(__name__)
 
@@ -148,9 +149,12 @@ def _load_or_create_totp_key() -> bytes | None:
 
     new_key = Fernet.generate_key()
     try:
-        fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd = os.open(
+            key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+        )
         with os.fdopen(fd, "wb") as f:
             f.write(new_key)
+        chown_to_runtime(key_file)
         return new_key
     except FileExistsError:
         try:
@@ -164,8 +168,9 @@ def _load_or_create_totp_key() -> bytes | None:
             return None
     except OSError:
         logger.warning(
-            "Unable to write TOTP encryption key to %s; storing TOTP secret without at-rest encryption.",
+            "Unable to write TOTP encryption key to %s; 2FA setup will fail until the key is writable or %s is configured.",
             key_file,
+            TOTP_ENCRYPTION_KEY_ENV_VAR,
         )
         return None
 
@@ -337,6 +342,20 @@ class ConsumedChallengeStore:
         for jti in expired:
             del self._consumed[jti]
 
+    def is_consumed(self, jti: str, now: float | None = None) -> bool:
+        """Return True if jti is currently recorded as consumed (O(1) lazy expiry)."""
+        if not jti:
+            return False
+        ts = int(time.time() if now is None else now)
+        with self._lock:
+            exp = self._consumed.get(jti)
+            if exp is None:
+                return False
+            if exp <= ts:
+                del self._consumed[jti]
+                return False
+            return True
+
     def consume(self, jti: str, exp: int, now: float | None = None) -> bool:
         """Mark jti as consumed. Returns True only if not previously consumed."""
         if not jti:
@@ -384,5 +403,10 @@ class RevokedTokenStore:
             return False
         ts = int(time.time() if now is None else now)
         with self._lock:
-            self._prune(ts)
-            return token_digest in self._revoked
+            exp = self._revoked.get(token_digest)
+            if exp is None:
+                return False
+            if exp <= ts:
+                del self._revoked[token_digest]
+                return False
+            return True

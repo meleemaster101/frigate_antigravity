@@ -37,6 +37,7 @@ from frigate.config.camera.updater import (
 )
 from frigate.const import BASE_DIR, CONFIG_DIR
 from frigate.models import User
+from frigate.util.ownership import chown_to_runtime
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +59,23 @@ MAX_ENDPOINT_LENGTH = 2048
 
 # Suffixes that only ever resolve on the local network
 INTERNAL_HOST_SUFFIXES = (".local", ".localdomain", ".internal", ".home.arpa")
+
+
+def _is_public_routable_ip(
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    """Return True only for unicast globally routable addresses."""
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        if not _is_public_routable_ip(addr.ipv4_mapped):
+            return False
+    return addr.is_global and not (
+        addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+        or addr.is_link_local
+        or addr.is_loopback
+        or addr.is_private
+    )
 
 
 def validate_push_endpoint(endpoint: Any) -> str | None:
@@ -102,7 +120,7 @@ def validate_push_endpoint(endpoint: Any) -> str | None:
     if address is not None:
         # A push service is never reachable at an address only this network can
         # route, so anything non-global is a misconfiguration at best
-        if not address.is_global:
+        if not _is_public_routable_ip(address):
             return "endpoint must not use a private address"
     elif hostname == "localhost" or "." not in hostname:
         return "endpoint must use a fully qualified hostname"
@@ -118,40 +136,53 @@ def validate_push_endpoint(endpoint: Any) -> str | None:
     return None
 
 
-def _resolve_and_verify_global_ip(hostname: str, port: int) -> str:
-    """Resolve hostname and require every returned address to be globally routable."""
+def _resolve_and_verify_global_ips(hostname: str, port: int) -> list[str]:
+    """Resolve hostname and return all unique IPs after requiring every IP to be public."""
     infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
     if not infos:
         raise OSError(f"Unable to resolve push endpoint host {hostname!r}")
 
-    first_ip: str | None = None
+    validated_ips: list[str] = []
+    seen: set[str] = set()
     for info in infos:
         raw_ip = info[4][0]
         # Strip IPv6 zone identifier if present
         addr_str = raw_ip.split("%", 1)[0]
         addr = ipaddress.ip_address(addr_str)
-        if not addr.is_global:
+        if not _is_public_routable_ip(addr):
             raise ValueError(
                 f"Push endpoint host {hostname!r} resolves to non-global address {addr_str}"
             )
-        if first_ip is None:
-            first_ip = raw_ip
+        if raw_ip not in seen:
+            seen.add(raw_ip)
+            validated_ips.append(raw_ip)
 
-    assert first_ip is not None
-    return first_ip
+    return validated_ips
+
+
+def _resolve_and_verify_global_ip(hostname: str, port: int) -> str:
+    """Resolve hostname and return the first validated public IP."""
+    return _resolve_and_verify_global_ips(hostname, port)[0]
 
 
 class _GlobalIPHTTPSConnection(HTTPSConnection):
-    """HTTPSConnection that validates resolved IPs are global and pins the connect IP."""
+    """HTTPSConnection that validates all resolved IPs and tries each until one connects."""
 
     def _new_conn(self) -> socket.socket:
-        pinned_ip = _resolve_and_verify_global_ip(self._dns_host, self.port)
-        return urllib3_connection.create_connection(
-            (pinned_ip, self.port),
-            self.timeout,
-            source_address=self.source_address,
-            socket_options=self.socket_options,
-        )
+        validated_ips = _resolve_and_verify_global_ips(self._dns_host, self.port)
+        last_err: OSError | None = None
+        for pinned_ip in validated_ips:
+            try:
+                return urllib3_connection.create_connection(
+                    (pinned_ip, self.port),
+                    self.timeout,
+                    source_address=self.source_address,
+                    socket_options=self.socket_options,
+                )
+            except OSError as err:
+                last_err = err
+        assert last_err is not None
+        raise last_err
 
 
 class _GlobalIPHTTPSConnectionPool(HTTPSConnectionPool):
@@ -174,6 +205,13 @@ class _GlobalIPHTTPSAdapter(HTTPAdapter):
         }
 
 
+class _BlockedHTTPAdapter(HTTPAdapter):
+    """Fail-closed adapter rejecting plaintext HTTP push requests."""
+
+    def send(self, request, *args, **kwargs):
+        raise requests.exceptions.InvalidSchema("Push endpoints must use HTTPS")
+
+
 class _NoRedirectSession(requests.Session):
     """Session that never follows redirects and blocks non-global push targets.
 
@@ -183,6 +221,7 @@ class _NoRedirectSession(requests.Session):
     def __init__(self) -> None:
         super().__init__()
         self.mount("https://", _GlobalIPHTTPSAdapter())
+        self.mount("http://", _BlockedHTTPAdapter())
 
     def request(self, *args: Any, **kwargs: Any) -> requests.Response:
         kwargs["allow_redirects"] = False
@@ -282,6 +321,7 @@ class WebPushClient(Communicator):
         self.vapid = Vapid01.from_file(vapid_path)
         with contextlib.suppress(OSError):
             os.chmod(vapid_path, 0o600)
+        chown_to_runtime(vapid_path)
 
         users: Iterator[dict[str, Any]] = (
             User.select(User.username, User.notification_tokens).dicts().iterator()
@@ -595,7 +635,7 @@ class WebPushClient(Communicator):
             )
             return True
         if (
-            now - self.last_camera_notification_time[camera]
+            now - self.last_camera_notification_time.get(camera, float("-inf"))
             < self.config.cameras[camera].notifications.cooldown
         ):
             logger.debug(

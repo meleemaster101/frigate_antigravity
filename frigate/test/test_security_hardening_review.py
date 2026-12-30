@@ -284,11 +284,13 @@ class TestSecurityHardeningHttp(BaseTestHttp):
     def setUp(self):
         super().setUp([User, Event, ReviewSegment])
         auth_api.password_attempts._attempts.clear()
+        auth_api.ip_login_attempts._attempts.clear()
         auth_api.consumed_totp_challenges._consumed.clear()
         self.minimal_config["auth"] = {"enabled": True}
 
     def tearDown(self):
         auth_api.password_attempts._attempts.clear()
+        auth_api.ip_login_attempts._attempts.clear()
         auth_api.consumed_totp_challenges._consumed.clear()
         super().tearDown()
 
@@ -319,6 +321,42 @@ class TestSecurityHardeningHttp(BaseTestHttp):
                     json={"totp_challenge": challenge, "totp_code": code},
                 )
                 self.assertEqual(r2.status_code, 401)
+
+    def test_totp_challenge_replay_does_not_mutate_last_step_or_recovery_codes(self):
+        from frigate.util.totp import generate_recovery_codes
+
+        secret = generate_totp_secret()
+        plaintext_codes, hashed_codes = generate_recovery_codes()
+        with patch.dict(os.environ, {TOTP_ENCRYPTION_KEY_ENV_VAR: "test-key"}):
+            User.insert(
+                username="alice",
+                role="viewer",
+                password_hash=hash_password(TEST_PASSWORD),
+                notification_tokens=[],
+                totp_enabled=True,
+                totp_secret=encrypt_totp_secret(secret),
+                totp_recovery_codes=hashed_codes,
+            ).execute()
+            app = self.create_app()
+            with AuthTestClient(app) as client:
+                challenge = create_totp_challenge_jwt("alice", app.jwt_token)
+                r1 = client.post(
+                    "/login",
+                    json={"totp_challenge": challenge, "totp_code": plaintext_codes[0]},
+                )
+                self.assertEqual(r1.status_code, 200)
+                before_user = User.get_by_id("alice")
+                self.assertEqual(len(before_user.totp_recovery_codes), 7)
+
+                # Replay with a second valid recovery code must NOT burn it
+                r2 = client.post(
+                    "/login",
+                    json={"totp_challenge": challenge, "totp_code": plaintext_codes[1]},
+                )
+                self.assertEqual(r2.status_code, 401)
+                after_user = User.get_by_id("alice")
+                self.assertEqual(len(after_user.totp_recovery_codes), 7)
+                self.assertEqual(after_user.totp_last_step, before_user.totp_last_step)
 
     def test_totp_enable_revokes_old_session_and_reissues_caller_cookie(self):
         with patch.dict(os.environ, {TOTP_ENCRYPTION_KEY_ENV_VAR: "test-key"}):
@@ -409,6 +447,69 @@ class TestSecurityHardeningHttp(BaseTestHttp):
             )
             self.assertEqual(r_locked.status_code, 429)
 
+    def test_unknown_username_flood_hits_ip_lockout_without_polluting_password_attempts(
+        self,
+    ):
+        self.minimal_config["auth"]["hash_iterations"] = 10
+        User.insert(
+            username="admin",
+            role="admin",
+            password_hash=hash_password(TEST_PASSWORD, iterations=10),
+            notification_tokens=[],
+        ).execute()
+        app = self.create_app()
+        with AuthTestClient(app) as client:
+            # Record one failure against known user admin
+            self.assertEqual(
+                client.post(
+                    "/login", json={"user": "admin", "password": "wrong-password"}
+                ).status_code,
+                401,
+            )
+            keys_before = set(auth_api.password_attempts._attempts.keys())
+            for i in range(29):
+                self.assertEqual(
+                    client.post(
+                        "/login",
+                        json={"user": f"bogus_{i}", "password": "wrong-password"},
+                    ).status_code,
+                    401,
+                )
+            # Unknown usernames must not be added to password_attempts
+            self.assertEqual(
+                set(auth_api.password_attempts._attempts.keys()), keys_before
+            )
+            # Per-IP limit kicks in before DB/PBKDF2
+            self.assertEqual(
+                client.post(
+                    "/login", json={"user": "bogus_final", "password": "wrong-password"}
+                ).status_code,
+                429,
+            )
+
+    def test_logout_cookie_delete_attributes_and_update_password_without_jwt(self):
+        User.insert(
+            username="alice",
+            role="viewer",
+            password_hash=hash_password(TEST_PASSWORD, iterations=10),
+            notification_tokens=[],
+        ).execute()
+        app = self.create_app()
+        with AuthTestClient(app) as client:
+            logout_res = client.post("/logout")
+            set_cookie = logout_res.headers.get("set-cookie", "").lower()
+            self.assertIn("httponly", set_cookie)
+            self.assertIn("samesite=lax", set_cookie)
+
+            app.jwt_token = None
+            r_pw = client.put(
+                "/users/alice/password",
+                json={"password": NEW_PASSWORD, "old_password": TEST_PASSWORD},
+                headers={"remote-user": "alice", "remote-role": "viewer"},
+            )
+            self.assertEqual(r_pw.status_code, 200)
+            self.assertNotIn("set-cookie", r_pw.headers)
+
     def test_post_probe_and_go2rtc_put_json_body(self):
         User.insert(
             username="admin",
@@ -422,13 +523,40 @@ class TestSecurityHardeningHttp(BaseTestHttp):
             proc = subprocess.CompletedProcess(
                 args=["ffprobe"], returncode=0, stdout=b'{"streams": []}', stderr=b""
             )
-            with patch("frigate.util.services.sp.run", return_value=proc):
+            with patch("frigate.util.services.sp.run", return_value=proc) as mrun:
                 r_probe = client.post(
                     "/ffprobe",
                     json={"paths": "rtsp://10.0.0.1/stream", "detailed": True},
                     headers=headers,
                 )
                 self.assertEqual(r_probe.status_code, 200)
+                cmd = mrun.call_args.args[0]
+                wl = cmd[cmd.index("-protocol_whitelist") + 1]
+                self.assertNotIn("file", wl.split(","))
+
+            too_many = ",".join(f"rtsp://10.0.0.1/s{i}" for i in range(17))
+            self.assertEqual(
+                client.post(
+                    "/ffprobe", json={"paths": too_many}, headers=headers
+                ).status_code,
+                400,
+            )
+            self.assertEqual(
+                client.post(
+                    "/ffprobe/snapshot",
+                    json={"url": "rtsp://10.0.0.1/stream", "timeout": 999},
+                    headers=headers,
+                ).status_code,
+                422,
+            )
+            self.assertEqual(
+                client.get(
+                    "/ffprobe/snapshot",
+                    params={"url": "rtsp://10.0.0.1/stream", "timeout": 0},
+                    headers=headers,
+                ).status_code,
+                422,
+            )
 
             put_resp = MagicMock(status_code=200, text="ok")
             with patch(
@@ -455,6 +583,106 @@ class TestSecurityHardeningHttp(BaseTestHttp):
                     headers=headers,
                 )
                 self.assertIn(r_reolink.status_code, (200, 400, 404, 500))
+
+    def test_followup_hardening_helpers(self):
+        import requests as req_lib
+
+        from frigate.api import chat as chat_api
+        from frigate.comms import webpush
+        from frigate.util.image import run_ffmpeg_snapshot
+
+        # WebPush: multicast, NAT64, IPv4-mapped loopback rejected; IPv6->IPv4 fallback works
+        for bad_ip in (
+            "224.0.0.1",
+            "ff02::1",
+            "64:ff9b::127.0.0.1",
+            "::ffff:127.0.0.1",
+        ):
+            with (
+                patch(
+                    "frigate.comms.webpush.socket.getaddrinfo",
+                    return_value=[(2, 1, 6, "", (bad_ip, 443))],
+                ),
+                self.assertRaises(ValueError),
+            ):
+                webpush._resolve_and_verify_global_ips("bad.example", 443)
+
+        conn = webpush._GlobalIPHTTPSConnection("push.example.com", 443)
+        conn._dns_host = "push.example.com"
+        fake_sock = MagicMock()
+        with (
+            patch(
+                "frigate.comms.webpush.socket.getaddrinfo",
+                return_value=[
+                    (10, 1, 6, "", ("2001:4860:4860::8888", 443, 0, 0)),
+                    (2, 1, 6, "", ("8.8.8.8", 443)),
+                ],
+            ),
+            patch(
+                "frigate.comms.webpush.urllib3_connection.create_connection",
+                side_effect=[OSError("Network is unreachable"), fake_sock],
+            ) as mock_cc,
+        ):
+            self.assertIs(conn._new_conn(), fake_sock)
+            self.assertEqual(mock_cc.call_count, 2)
+            self.assertEqual(mock_cc.call_args_list[1].args[0], ("8.8.8.8", 443))
+
+        # Plaintext http:// push fails closed
+        with self.assertRaises(req_lib.exceptions.InvalidSchema):
+            webpush._push_session.post("http://example.com/push")
+
+        # _within_cooldown handles dynamically added camera
+        wp = object.__new__(WebPushClient)
+        wp.config = SimpleNamespace(
+            cameras={
+                "new_cam": SimpleNamespace(notifications=SimpleNamespace(cooldown=60))
+            },
+            notifications=SimpleNamespace(cooldown=60),
+        )
+        wp.last_notification_time = float("-inf")
+        wp.last_camera_notification_time = {}
+        self.assertFalse(wp._within_cooldown("new_cam"))
+
+        # RevokedTokenStore.is_revoked does O(1) lazy expiry without calling _prune
+        store = RevokedTokenStore()
+        now = time.time()
+        store.revoke("expired-tok", int(now) + 5, now)
+        with patch.object(store, "_prune") as mock_prune:
+            self.assertTrue(store.is_revoked("expired-tok", now))
+            self.assertFalse(store.is_revoked("expired-tok", now + 10))
+            mock_prune.assert_not_called()
+
+        # ONVIF host check strips optional :port
+        self.assertTrue(
+            _is_safe_onvif_stream_uri(
+                "RTSP://192.168.1.10:554/stream", "192.168.1.10:80"
+            )
+        )
+
+        # run_ffmpeg_snapshot rejects leading dash and passes -protocol_whitelist
+        ffmpeg = SimpleNamespace(ffmpeg_path="ffmpeg")
+        self.assertEqual(run_ffmpeg_snapshot(ffmpeg, "-help", "mjpeg")[0], None)
+        done = subprocess.CompletedProcess(
+            args=["ffmpeg"], returncode=0, stdout=b"img", stderr=b""
+        )
+        with patch("frigate.util.image.sp.run", return_value=done) as mrun:
+            run_ffmpeg_snapshot(
+                ffmpeg,
+                "rtsp://10.0.0.1/live",
+                "mjpeg",
+                protocol_whitelist="rtsp,tcp",
+            )
+            cmd = mrun.call_args.args[0]
+            self.assertIn("-protocol_whitelist", cmd)
+
+        # Chat system prompt pinning strips a second role=="system" message
+        chat_api._issued_system_prompts.clear()
+        chat_api._record_system_prompt(("front_door",), "legit system prompt")
+        self.assertTrue(
+            chat_api._is_valid_pinned_system_prompt(
+                ("front_door",), "legit system prompt"
+            )
+        )
 
 
 if __name__ == "__main__":

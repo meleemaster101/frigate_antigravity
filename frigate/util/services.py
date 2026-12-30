@@ -1377,9 +1377,10 @@ def apply_go2rtc_ffmpeg_config(
     return restricted
 
 
-_FFPROBE_PROTOCOL_WHITELIST = (
-    "file,crypto,data,rtp,udp,tcp,rtsp,rtsps,http,https,tls,rtmp,rtmps"
+FFPROBE_NETWORK_PROTOCOL_WHITELIST = (
+    "crypto,rtp,udp,tcp,rtsp,rtsps,http,https,tls,rtmp,rtmps"
 )
+_FFPROBE_PROTOCOL_WHITELIST = f"file,data,{FFPROBE_NETWORK_PROTOCOL_WHITELIST}"
 
 _LOG_USERPASS_RE = re.compile(
     r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@?#]+):([^/\s@?#]+)@"
@@ -1397,7 +1398,13 @@ def redact_log_credentials(text: str) -> str:
     return redacted
 
 
-def ffprobe_stream(ffmpeg, path: str, detailed: bool = False) -> sp.CompletedProcess:
+def ffprobe_stream(
+    ffmpeg,
+    path: str,
+    detailed: bool = False,
+    *,
+    allow_local_files: bool = True,
+) -> sp.CompletedProcess:
     """Run ffprobe on stream."""
     clean_path = escape_special_characters(path)
     if not clean_path or clean_path.startswith("-"):
@@ -1407,6 +1414,12 @@ def ffprobe_stream(ffmpeg, path: str, detailed: bool = False) -> sp.CompletedPro
             stdout=b"",
             stderr=b"Invalid stream path",
         )
+
+    protocol_whitelist = (
+        _FFPROBE_PROTOCOL_WHITELIST
+        if allow_local_files
+        else FFPROBE_NETWORK_PROTOCOL_WHITELIST
+    )
 
     # Base entries that are always included
     stream_entries = "codec_type,codec_long_name,width,height,bit_rate,duration,display_aspect_ratio,avg_frame_rate"
@@ -1424,7 +1437,7 @@ def ffprobe_stream(ffmpeg, path: str, detailed: bool = False) -> sp.CompletedPro
             cmd += ["-rtsp_transport", rtsp_transport]
         cmd += [
             "-protocol_whitelist",
-            _FFPROBE_PROTOCOL_WHITELIST,
+            protocol_whitelist,
             "-timeout",
             "1000000",
             "-print_format",

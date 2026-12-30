@@ -1397,11 +1397,14 @@ async def logs(
 ):
     """Get logs for the requested service (frigate/nginx/go2rtc)"""
 
+    def _read_and_redact_log(service_location: str) -> str:
+        with open(service_location) as file:
+            return redact_log_credentials(file.read())
+
     async def download_logs(service_location: str):
         try:
-            async with aiofiles.open(service_location) as file:
-                contents = await file.read()
-            return JSONResponse(jsonable_encoder(redact_log_credentials(contents)))
+            contents = await asyncio.to_thread(_read_and_redact_log, service_location)
+            return JSONResponse(jsonable_encoder(contents))
         except FileNotFoundError as e:
             logger.error(e)
             return JSONResponse(

@@ -81,7 +81,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const response = await axios.post(
         "logout",
         {},
-        { withCredentials: true },
+        {
+          withCredentials: true,
+          headers: { "X-CSRF-TOKEN": 1 },
+        },
       );
       const serverRedirect = sanitizeLogoutUrl(response.data?.redirect);
       if (serverRedirect) {

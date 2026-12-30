@@ -24,6 +24,7 @@ apt-get -qq install -y libva-dev
 
 # Build gmmlib (required by media-driver)
 wget -qO gmmlib.tar.gz "https://github.com/intel/gmmlib/archive/refs/tags/${GMMLIB_VERSION}.tar.gz"
+echo "36f2ff2b59158d1253a33d735f4e35a1b5740c4751818bdaa222b8ddf96ee881  gmmlib.tar.gz" | sha256sum -c -
 mkdir /tmp/gmmlib
 tar -xf gmmlib.tar.gz -C /tmp/gmmlib --strip-components 1
 cmake -S /tmp/gmmlib -B /tmp/gmmlib/build -DCMAKE_BUILD_TYPE=Release
@@ -32,6 +33,7 @@ make -C /tmp/gmmlib/build install
 
 # Build intel-media-driver
 wget -qO media-driver.tar.gz "https://github.com/intel/media-driver/archive/refs/tags/${MEDIA_DRIVER_VERSION}.tar.gz"
+echo "ba0f124c8e08e0675725f9631b7b1b1c371944b31b7a58a62d2c99338e7ce230  media-driver.tar.gz" | sha256sum -c -
 mkdir /tmp/media-driver
 tar -xf media-driver.tar.gz -C /tmp/media-driver --strip-components 1
 cmake -S /tmp/media-driver -B /tmp/media-driver/build \

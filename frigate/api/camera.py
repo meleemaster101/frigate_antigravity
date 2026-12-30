@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import JSONResponse
 from filelock import FileLock, Timeout
 from onvif import ONVIFCamera, ONVIFError
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from ruamel.yaml import YAML
 from zeep.exceptions import Fault, TransportError
 from zeep.transports import AsyncTransport
@@ -52,6 +52,7 @@ from frigate.util.live_streams import (
     sync_transcode_streams,
 )
 from frigate.util.services import (
+    FFPROBE_NETWORK_PROTOCOL_WHITELIST,
     analyze_record_keyframes,
     ffprobe_stream,
     is_restricted_go2rtc_api_source,
@@ -60,6 +61,10 @@ from frigate.util.services import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=[Tags.camera])
+
+MAX_FFPROBE_PATHS = 16
+MIN_SNAPSHOT_TIMEOUT = 1
+MAX_SNAPSHOT_TIMEOUT = 60
 
 
 class Go2RtcStreamPutBody(BaseModel):
@@ -73,7 +78,7 @@ class FfprobeBody(BaseModel):
 
 class FfprobeSnapshotBody(BaseModel):
     url: str = ""
-    timeout: int = 10
+    timeout: int = Field(default=10, ge=MIN_SNAPSHOT_TIMEOUT, le=MAX_SNAPSHOT_TIMEOUT)
 
 
 class ReolinkDetectBody(BaseModel):
@@ -95,7 +100,14 @@ _ALLOWED_STREAM_URI_SCHEMES = frozenset({"rtsp", "rtsps", "http", "https"})
 
 
 def _normalize_probe_host(host: str) -> str:
-    return host.strip().strip("[]").lower()
+    stripped = host.strip()
+    try:
+        parsed = urlparse(f"http://{stripped}")
+        if parsed.hostname:
+            return parsed.hostname.lower()
+    except ValueError:
+        pass
+    return stripped.strip("[]").lower()
 
 
 def _is_safe_onvif_stream_uri(uri: Any, expected_host: str) -> bool:
@@ -396,21 +408,33 @@ def ffprobe(request: Request, paths: str = "", detailed: bool = False):
                 status_code=404,
             )
 
-        paths = map(
-            lambda input: input.path,
-            request.app.frigate_config.cameras[camera].ffmpeg.inputs,
-        )
+        paths = [
+            input.path
+            for input in request.app.frigate_config.cameras[camera].ffmpeg.inputs
+        ]
     elif "," in clean_camera_user_pass(path_param):
         paths = path_param.split(",")
     else:
         paths = [path_param]
+
+    if len(paths) > MAX_FFPROBE_PATHS:
+        return JSONResponse(
+            content={
+                "success": False,
+                "message": f"Too many paths requested (maximum {MAX_FFPROBE_PATHS}).",
+            },
+            status_code=400,
+        )
 
     # user has multiple streams
     output = []
 
     for path in paths:
         ffprobe = ffprobe_stream(
-            request.app.frigate_config.ffmpeg, path.strip(), detailed=detailed
+            request.app.frigate_config.ffmpeg,
+            path.strip(),
+            detailed=detailed,
+            allow_local_files=path_param.startswith("camera"),
         )
 
         if ffprobe.returncode != 0:
@@ -551,9 +575,13 @@ def ffprobe_snapshot_post(request: Request, body: FfprobeSnapshotBody):
 
 
 @router.get("/ffprobe/snapshot", dependencies=[Depends(require_role(["admin"]))])
-def ffprobe_snapshot(request: Request, url: str = "", timeout: int = 10):
+def ffprobe_snapshot(
+    request: Request,
+    url: str = "",
+    timeout: int = Query(10, ge=MIN_SNAPSHOT_TIMEOUT, le=MAX_SNAPSHOT_TIMEOUT),
+):
     """Get a snapshot from a stream URL using ffmpeg."""
-    if not url:
+    if not url or url.startswith("-"):
         return JSONResponse(
             content={"success": False, "message": "URL parameter is required"},
             status_code=400,
@@ -562,7 +590,11 @@ def ffprobe_snapshot(request: Request, url: str = "", timeout: int = 10):
     config: FrigateConfig = request.app.frigate_config
 
     image_data, error = run_ffmpeg_snapshot(
-        config.ffmpeg, url, "mjpeg", timeout=timeout
+        config.ffmpeg,
+        url,
+        "mjpeg",
+        timeout=timeout,
+        protocol_whitelist=FFPROBE_NETWORK_PROTOCOL_WHITELIST,
     )
 
     if image_data:
@@ -1202,15 +1234,15 @@ async def onvif_probe(
                                 continue
                             # If credentials were provided, do NOT add the unauthenticated URI.
                             try:
-                                if isinstance(uri, str) and uri.startswith("rtsp://"):
+                                if isinstance(uri, str) and uri.lower().startswith(
+                                    "rtsp://"
+                                ):
                                     if username and password and "@" not in uri:
                                         # Inject raw credentials and add only the
                                         # authenticated version. The credentials will be encoded
                                         # later by ffprobe_stream or the config system.
                                         cred = f"{username}:{password}@"
-                                        injected = uri.replace(
-                                            "rtsp://", f"rtsp://{cred}", 1
-                                        )
+                                        injected = f"rtsp://{cred}{uri[7:]}"
                                         rtsp_candidates.append(
                                             {
                                                 "source": "GetStreamUri",

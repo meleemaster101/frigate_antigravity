@@ -1282,14 +1282,21 @@ def run_ffmpeg_snapshot(
     seek_time: float | None = None,
     height: int | None = None,
     timeout: int | None = None,
+    protocol_whitelist: str | None = None,
 ) -> tuple[bytes | None, str]:
     """Run ffmpeg to extract a snapshot/image from a video source."""
+    if not input_path or input_path.startswith("-"):
+        return None, "Invalid input path"
+
     ffmpeg_cmd = [
         ffmpeg.ffmpeg_path,
         "-hide_banner",
         "-loglevel",
         "warning",
     ]
+
+    if protocol_whitelist:
+        ffmpeg_cmd.extend(["-protocol_whitelist", protocol_whitelist])
 
     if seek_time is not None:
         ffmpeg_cmd.extend(["-ss", f"00:00:{seek_time}"])

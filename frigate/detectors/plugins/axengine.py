@@ -1,6 +1,7 @@
 import logging
 import os.path
 import re
+import tempfile
 from typing import Literal
 
 import requests
@@ -36,6 +37,7 @@ AXENGINE_MANIFEST = RuntimeManifest(
 supported_models = {
     ModelTypeEnum.yologeneric: r"^frigate-yolov9-[A-Za-z0-9_.-]+$",
 }
+_MAX_MODEL_BYTES = 512 * 1024 * 1024
 
 model_cache_dir = os.path.join(MODEL_CACHE_DIR, "axengine_cache/")
 
@@ -115,14 +117,29 @@ class Axengine(DetectionApi):
             "/"
         )
         url = f"{HF_ENDPOINT}/AXERA-TECH/frigate-resource/resolve/axmodel/{filename}"
-        tmp_path = f"{dest}.part"
-        with requests.get(url, stream=True, timeout=30) as resp:
-            resp.raise_for_status()
-            with open(tmp_path, "wb") as f:
-                for chunk in resp.iter_content(chunk_size=65536):
-                    if chunk:
+        tmp_path = None
+        try:
+            with requests.get(url, stream=True, timeout=30) as resp:
+                resp.raise_for_status()
+                fd, tmp_path = tempfile.mkstemp(
+                    dir=model_cache_dir, suffix=".axmodel.part"
+                )
+                total = 0
+                with os.fdopen(fd, "wb") as f:
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > _MAX_MODEL_BYTES:
+                            raise ValueError(
+                                f"Downloaded model exceeds {_MAX_MODEL_BYTES} bytes"
+                            )
                         f.write(chunk)
-        os.replace(tmp_path, dest)
+            os.replace(tmp_path, dest)
+            tmp_path = None
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                os.remove(tmp_path)
 
     def detect_raw(self, tensor_input):
         results = None

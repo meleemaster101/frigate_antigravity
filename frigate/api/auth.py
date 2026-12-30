@@ -53,6 +53,7 @@ from frigate.models import User
 from frigate.notices import raise_notice
 from frigate.util.live_streams import is_transcode_stream_name
 from frigate.util.origin import origin_allowed
+from frigate.util.ownership import chown_to_runtime
 from frigate.util.totp import (
     ConsumedChallengeStore,
     TotpAttemptTracker,
@@ -346,8 +347,29 @@ totp_attempts = TotpAttemptTracker()
 password_attempts = TotpAttemptTracker(
     max_attempts=10, window_seconds=300, max_users=5000
 )
+ip_login_attempts = TotpAttemptTracker(
+    max_attempts=30, window_seconds=300, max_users=5000
+)
 consumed_totp_challenges = ConsumedChallengeStore()
-_totp_verify_lock = threading.Lock()
+_MAX_TOTP_USER_LOCKS = 1000
+_totp_user_locks_guard = threading.Lock()
+_totp_user_locks: dict[str, threading.Lock] = {}
+
+
+def _get_totp_user_lock(username: str) -> threading.Lock:
+    """Return a per-user lock so 2FA PBKDF2 work never serializes other users."""
+    with _totp_user_locks_guard:
+        lock = _totp_user_locks.get(username)
+        if lock is None:
+            if len(_totp_user_locks) >= _MAX_TOTP_USER_LOCKS:
+                for key in list(_totp_user_locks.keys()):
+                    if not _totp_user_locks[key].locked():
+                        del _totp_user_locks[key]
+                        if len(_totp_user_locks) < _MAX_TOTP_USER_LOCKS:
+                            break
+            lock = threading.Lock()
+            _totp_user_locks[username] = lock
+        return lock
 
 
 def get_remote_addr(request: Request):
@@ -442,10 +464,13 @@ def get_jwt_secret() -> str:
             jwt_secret = secrets.token_hex(64)
             try:
                 fd = os.open(
-                    jwt_secret_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+                    jwt_secret_file,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
                 )
                 with os.fdopen(fd, "w") as f:
                     f.write(str(jwt_secret))
+                chown_to_runtime(jwt_secret_file)
             except Exception:
                 logger.warning(
                     "Unable to write jwt token file to config directory. A new jwt token will be created at each startup."
@@ -885,7 +910,7 @@ def auth(request: Request):
         return fail_response
 
     try:
-        token = jwt.decode(encoded_token, request.app.jwt_token)
+        token = jwt.decode(encoded_token, request.app.jwt_token, algorithms=["HS256"])
         if token.claims.get("purpose") is not None:
             logger.debug("non-session jwt token rejected")
             return fail_response
@@ -1067,7 +1092,9 @@ def logout(request: Request):
         and getattr(request.app, "jwt_token", None) is not None
     ):
         try:
-            decoded = jwt.decode(encoded_token, request.app.jwt_token)
+            decoded = jwt.decode(
+                encoded_token, request.app.jwt_token, algorithms=["HS256"]
+            )
             exp = int(decoded.claims.get("exp", 0))
             if exp > 0:
                 digest = hashlib.sha256(encoded_token.encode("utf-8")).hexdigest()
@@ -1080,7 +1107,12 @@ def logout(request: Request):
         content={"success": True, "redirect": f"{base_path}/login"},
         status_code=200,
     )
-    response.delete_cookie(auth_config.cookie_name)
+    response.delete_cookie(
+        auth_config.cookie_name,
+        httponly=True,
+        secure=is_secure_request(request),
+        samesite="lax",
+    )
     return response
 
 
@@ -1144,7 +1176,17 @@ def login(request: Request, body: AppPostLoginBody):
                 status_code=429,
             )
 
-        with _totp_verify_lock:
+        with _get_totp_user_lock(username):
+            if challenge_jti is not None and consumed_totp_challenges.is_consumed(
+                challenge_jti, now
+            ):
+                return JSONResponse(
+                    content={
+                        "message": "Verification session expired. Please sign in again."
+                    },
+                    status_code=401,
+                )
+
             try:
                 fresh_user: User = User.get_by_id(username)
             except DoesNotExist:
@@ -1204,15 +1246,7 @@ def login(request: Request, body: AppPostLoginBody):
                 ).execute()
 
             if challenge_jti is not None:
-                if not consumed_totp_challenges.consume(
-                    challenge_jti, challenge_exp, now
-                ):
-                    return JSONResponse(
-                        content={
-                            "message": "Verification session expired. Please sign in again."
-                        },
-                        status_code=401,
-                    )
+                consumed_totp_challenges.consume(challenge_jti, challenge_exp, now)
 
         totp_attempts.reset(username)
         return None
@@ -1224,7 +1258,9 @@ def login(request: Request, body: AppPostLoginBody):
             status_code=401,
         )
         try:
-            challenge_token = jwt.decode(body.totp_challenge, request.app.jwt_token)
+            challenge_token = jwt.decode(
+                body.totp_challenge, request.app.jwt_token, algorithms=["HS256"]
+            )
             claims = challenge_token.claims
             challenge_exp = int(claims.get("exp", 0))
             challenge_jti = claims.get("jti")
@@ -1288,7 +1324,9 @@ def login(request: Request, body: AppPostLoginBody):
     attempt_key = f"{user}|{remote_addr}"
     now = time.time()
 
-    if password_attempts.is_locked(attempt_key, now):
+    if ip_login_attempts.is_locked(remote_addr, now) or password_attempts.is_locked(
+        attempt_key, now
+    ):
         logger.warning("Login rate-limited for user '%s' from %s", user, remote_addr)
         return JSONResponse(
             content={"message": "Too many failed login attempts. Try again later."},
@@ -1298,9 +1336,11 @@ def login(request: Request, body: AppPostLoginBody):
     try:
         db_user = User.get_by_id(user)
     except DoesNotExist:
-        # Hash anyway so response timing doesn't reveal which usernames exist
+        # Hash anyway so response timing doesn't reveal which usernames exist.
+        # Record only in the per-IP tracker so bogus usernames cannot evict
+        # known-user lockout entries from password_attempts.
         hash_password(password, iterations=auth_config.hash_iterations)
-        password_attempts.record_failure(attempt_key, now)
+        ip_login_attempts.record_failure(remote_addr, now)
         logger.warning(f"Login failed for unknown user '{user}' from {remote_addr}")
         failed_logins.record(user, now)
         return JSONResponse(content={"message": "Login failed"}, status_code=401)
@@ -1337,6 +1377,7 @@ def login(request: Request, body: AppPostLoginBody):
         return _issue_session_response(user, role)
 
     password_attempts.record_failure(attempt_key, now)
+    ip_login_attempts.record_failure(remote_addr, now)
     logger.warning(
         f"Login failed for user '{user}' (invalid password) from {remote_addr}"
     )
@@ -1527,7 +1568,11 @@ async def update_password(
     response = JSONResponse(content={"success": True})
 
     # If user changed their own password, issue a new JWT to keep them logged in
-    if current_username == username:
+    if (
+        current_username == username
+        and current_role
+        and getattr(request.app, "jwt_token", None) is not None
+    ):
         JWT_COOKIE_NAME = request.app.frigate_config.auth.cookie_name
         JWT_SESSION_LENGTH = request.app.frigate_config.auth.session_length
 
@@ -1745,7 +1790,7 @@ async def enable_totp(request: Request, username: str, body: AppPostTotpEnableBo
         )
 
     def _verify_and_activate() -> tuple[str, int, Any]:
-        with _totp_verify_lock:
+        with _get_totp_user_lock(username):
             try:
                 user = User.get_by_id(username)
             except DoesNotExist:
@@ -1862,7 +1907,7 @@ async def disable_totp(request: Request, username: str, body: AppPostTotpDisable
         password_attempts.reset(attempt_key)
 
     def _verify_and_clear() -> tuple[str, int, Any]:
-        with _totp_verify_lock:
+        with _get_totp_user_lock(username):
             try:
                 fresh_user = User.get_by_id(username)
             except DoesNotExist:
@@ -1968,7 +2013,7 @@ async def regenerate_totp_recovery_codes(
     password_attempts.reset(attempt_key)
 
     def _verify_and_regenerate() -> tuple[str, int, Any]:
-        with _totp_verify_lock:
+        with _get_totp_user_lock(username):
             now_inner = time.time()
             if totp_attempts.is_locked(username, now_inner):
                 return (

@@ -99,6 +99,7 @@ def _is_valid_pinned_system_prompt(cameras_key: tuple[str, ...], content: str) -
             return True
     return False
 
+
 router = APIRouter(tags=[Tags.chat])
 
 # Tool result recorded for a rejected write tool call. Providers require a
@@ -1555,7 +1556,7 @@ async def chat_completion(
         cameras_key, pinned_system
     ):
         conversation.append({"role": "system", "content": pinned_system})
-        remaining_messages = body.messages[1:]
+        remaining_messages = [m for m in body.messages[1:] if m.role != "system"]
     else:
         server_system_prompt = build_chat_system_prompt(
             config=config,
