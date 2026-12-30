@@ -20,30 +20,44 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=[Tags.notifications])
 
 
-def _validate_subscription(sub: Any) -> str | None:
-    """Return a reason the subscription is unusable, or None when it is valid."""
-    if not isinstance(sub, dict):
-        return "subscription must be an object"
+MAX_SUB_KEY_LENGTH = 512
 
-    reason = validate_push_endpoint(sub.get("endpoint"))
+
+def _sanitize_subscription(sub: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate and return a minimal subscription dict, or (None, reason)."""
+    if not isinstance(sub, dict):
+        return None, "subscription must be an object"
+
+    endpoint = sub.get("endpoint")
+    reason = validate_push_endpoint(endpoint)
 
     if reason:
-        return reason
+        return None, reason
 
     keys = sub.get("keys")
 
     if not isinstance(keys, dict):
-        return "subscription must include keys"
+        return None, "subscription must include keys"
 
+    clean_keys: dict[str, str] = {}
     # WebPusher raises on a missing key, which would break every send for the
     # user rather than just this registration
     for name in ("p256dh", "auth"):
         value = keys.get(name)
 
         if not isinstance(value, str) or not value:
-            return f"subscription keys must include {name}"
+            return None, f"subscription keys must include {name}"
+        if len(value) > MAX_SUB_KEY_LENGTH:
+            return None, f"subscription key {name} is too long"
+        clean_keys[name] = value
 
-    return None
+    return {"endpoint": endpoint, "keys": clean_keys}, None
+
+
+def _validate_subscription(sub: Any) -> str | None:
+    """Return a reason the subscription is unusable, or None when it is valid."""
+    _, reason = _sanitize_subscription(sub)
+    return reason
 
 
 @router.get(
@@ -93,7 +107,23 @@ def register_notifications(request: Request, body: dict = None):
                 status_code=401,
             )
     else:
-        username = "admin"
+        remote_role = request.headers.get("remote-role")
+        remote_user = request.headers.get("remote-user")
+        if remote_role and remote_role != "admin":
+            proxy_user = (
+                User.get_or_none(User.username == remote_user) if remote_user else None
+            )
+            if proxy_user is None or proxy_user.role != remote_role:
+                return JSONResponse(
+                    content={
+                        "success": False,
+                        "message": "Notification registration is not allowed for this proxy role.",
+                    },
+                    status_code=403,
+                )
+            username = proxy_user.username
+        else:
+            username = "admin"
 
     json: dict[str, Any] = body or {}
     sub = json.get("sub")
@@ -104,9 +134,9 @@ def register_notifications(request: Request, body: dict = None):
             status_code=400,
         )
 
-    reason = _validate_subscription(sub)
+    clean_sub, reason = _sanitize_subscription(sub)
 
-    if reason:
+    if reason or clean_sub is None:
         logger.warning(
             "Rejected notification registration for %s: %s", username, reason
         )
@@ -125,14 +155,14 @@ def register_notifications(request: Request, body: dict = None):
             status_code=404,
         )
 
-    endpoint = sub.get("endpoint")
+    endpoint = clean_sub["endpoint"]
     existing_tokens = user.notification_tokens or []
     tokens = [
         token
         for token in existing_tokens
         if not (isinstance(token, dict) and token.get("endpoint") == endpoint)
     ]
-    tokens.append(sub)
+    tokens.append(clean_sub)
     if len(tokens) > MAX_NOTIFICATION_TOKENS_PER_USER:
         tokens = tokens[-MAX_NOTIFICATION_TOKENS_PER_USER:]
 

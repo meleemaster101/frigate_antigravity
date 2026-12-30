@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import re
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Request
@@ -83,6 +84,7 @@ def create_fastapi_app(
     enforce_default_admin: bool = True,
     config_holder: ConfigHolder | None = None,
     notice_registry: NoticeRegistry | None = None,
+    revoke_user_websockets: Callable[[str], None] | None = None,
 ):
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -111,28 +113,15 @@ def create_fastapi_app(
         plugins=(plugins.ForwardedForPlugin(),),
     )
 
-    # Middleware to connect to DB before and close connection after request
-    # https://github.com/fastapi/full-stack-fastapi-template/issues/224#issuecomment-737423886
-    # https://fastapi.tiangolo.com/tutorial/middleware/#before-and-after-the-response
     @app.middleware("http")
     async def frigate_middleware(request: Request, call_next):
-        # Before request
         if not check_csrf(request):
             return JSONResponse(
                 content={"success": False, "message": "Missing CSRF header"},
                 status_code=401,
             )
 
-        if database.is_closed():
-            database.connect()
-
-        try:
-            response = await call_next(request)
-            return response
-        finally:
-            # After request https://stackoverflow.com/a/75487519
-            if not database.is_closed():
-                database.close()
+        return await call_next(request)
 
     # Rate limiter (used for login endpoint)
     if frigate_config.auth.failed_login_rate_limit is None:
@@ -180,6 +169,8 @@ def create_fastapi_app(
     app.profile_manager = profile_manager
     app.config_holder = config_holder
     app.revoked_tokens = RevokedTokenStore()
+    app.revoked_tokens.load_from_db()
+    app.revoke_user_websockets = revoke_user_websockets
 
     if frigate_config.auth.enabled:
         secret = get_jwt_secret()

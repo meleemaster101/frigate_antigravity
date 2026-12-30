@@ -11,7 +11,7 @@ from urllib.parse import quote_plus, urlparse
 
 import httpx
 import requests
-from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from filelock import FileLock, Timeout
 from onvif import ONVIFCamera, ONVIFError
@@ -22,6 +22,7 @@ from zeep.transports import AsyncTransport
 
 from frigate.api.auth import (
     _get_stream_owner_cameras,
+    _is_existing_go2rtc_stream,
     allow_any_authenticated,
     get_current_user,
     invalidate_go2rtc_streams_cache,
@@ -197,11 +198,28 @@ async def go2rtc_streams(request: Request):
     )
 
 
+def _require_csrf_for_browser_get(request: Request) -> None:
+    """Reject cross-site/cookie-authenticated browser GET requests without X-CSRF-TOKEN."""
+    if request.method != "GET":
+        return
+    fetch_site = request.headers.get("sec-fetch-site", "").lower()
+    if fetch_site in ("cross-site", "same-site"):
+        raise HTTPException(status_code=401, detail="Cross-site request blocked")
+    cookie_name = request.app.frigate_config.auth.cookie_name
+    if cookie_name in request.cookies and "x-csrf-token" not in request.headers:
+        raise HTTPException(status_code=401, detail="Missing CSRF header")
+
+
 @router.get(
     "/go2rtc/streams/{stream_name}",
     dependencies=[Depends(require_go2rtc_stream_access)],
 )
 def go2rtc_camera_stream(request: Request, stream_name: str):
+    if not _is_existing_go2rtc_stream(request, stream_name):
+        return JSONResponse(
+            content={"success": False, "message": "Stream not found"},
+            status_code=404,
+        )
     try:
         r = requests.get(
             "http://127.0.0.1:1984/api/streams",
@@ -381,7 +399,13 @@ def ffprobe_post(request: Request, body: FfprobeBody):
     return ffprobe(request, paths=body.paths, detailed=body.detailed)
 
 
-@router.get("/ffprobe", dependencies=[Depends(require_role(["admin"]))])
+@router.get(
+    "/ffprobe",
+    dependencies=[
+        Depends(require_role(["admin"])),
+        Depends(_require_csrf_for_browser_get),
+    ],
+)
 def ffprobe(request: Request, paths: str = "", detailed: bool = False):
     path_param = paths
 
@@ -574,7 +598,13 @@ def ffprobe_snapshot_post(request: Request, body: FfprobeSnapshotBody):
     return ffprobe_snapshot(request, url=body.url, timeout=body.timeout)
 
 
-@router.get("/ffprobe/snapshot", dependencies=[Depends(require_role(["admin"]))])
+@router.get(
+    "/ffprobe/snapshot",
+    dependencies=[
+        Depends(require_role(["admin"])),
+        Depends(_require_csrf_for_browser_get),
+    ],
+)
 def ffprobe_snapshot(
     request: Request,
     url: str = "",
@@ -623,7 +653,13 @@ def reolink_detect_post(body: ReolinkDetectBody):
     )
 
 
-@router.get("/reolink/detect", dependencies=[Depends(require_role(["admin"]))])
+@router.get(
+    "/reolink/detect",
+    dependencies=[
+        Depends(require_role(["admin"])),
+        Depends(_require_csrf_for_browser_get),
+    ],
+)
 def reolink_detect(host: str = "", username: str = "", password: str = ""):
     """
     Detect Reolink camera capabilities and recommend optimal protocol.
@@ -867,7 +903,10 @@ async def onvif_probe_post(request: Request, body: OnvifProbeBody):
 
 @router.get(
     "/onvif/probe",
-    dependencies=[Depends(require_role(["admin"]))],
+    dependencies=[
+        Depends(require_role(["admin"])),
+        Depends(_require_csrf_for_browser_get),
+    ],
     summary="Probe ONVIF device",
     description=(
         "Probe an ONVIF device to determine capabilities and optionally test available stream URIs. "

@@ -127,8 +127,12 @@ def raw_transcode_streams(config: dict[str, Any]) -> dict[str, str]:
             quality
             for quality in (qualities if isinstance(qualities, list) else [])
             if isinstance(quality, dict)
-            and "height" in quality
-            and "bitrate" in quality
+            and isinstance(quality.get("height"), int)
+            and not isinstance(quality.get("height"), bool)
+            and 0 < quality["height"] <= 8192
+            and isinstance(quality.get("bitrate"), int)
+            and not isinstance(quality.get("bitrate"), bool)
+            and 0 < quality["bitrate"] <= 500000
         ]
         streams.update(transcode_streams(camera, source, valid))
 

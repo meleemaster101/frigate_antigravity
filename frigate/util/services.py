@@ -1336,6 +1336,45 @@ def find_restricted_go2rtc_exec_changes(
     return changed
 
 
+def _collect_interpolation_paths(
+    obj: Any, old_obj: Any, prefix: str, found: list[str]
+) -> None:
+    if isinstance(obj, dict):
+        old_dict = old_obj if isinstance(old_obj, dict) else {}
+        for key, value in obj.items():
+            key_str = str(key)
+            path = f"{prefix}.{key_str}" if prefix else key_str
+            if prefix == "" and key_str == "streams":
+                continue
+            if "${" in key_str and key not in old_dict:
+                found.append(path)
+                continue
+            _collect_interpolation_paths(value, old_dict.get(key), path, found)
+    elif isinstance(obj, list):
+        old_list = old_obj if isinstance(old_obj, list) else []
+        for idx, item in enumerate(obj):
+            old_item = old_list[idx] if idx < len(old_list) else None
+            _collect_interpolation_paths(item, old_item, f"{prefix}[{idx}]", found)
+    elif isinstance(obj, str) and "${" in obj and obj != old_obj:
+        found.append(prefix or "go2rtc")
+
+
+def find_restricted_go2rtc_interpolation_changes(
+    old_go2rtc: dict[str, Any] | None, new_go2rtc: dict[str, Any] | None
+) -> list[str]:
+    """Return dotted paths of new/changed non-stream go2rtc keys/values containing '${'."""
+    if is_go2rtc_arbitrary_exec_allowed():
+        return []
+    found: list[str] = []
+    _collect_interpolation_paths(
+        new_go2rtc if isinstance(new_go2rtc, dict) else {},
+        old_go2rtc if isinstance(old_go2rtc, dict) else {},
+        "",
+        found,
+    )
+    return found
+
+
 def apply_go2rtc_ffmpeg_config(
     go2rtc_config: dict[str, Any], ffmpeg_path: str
 ) -> list[str]:

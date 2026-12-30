@@ -85,6 +85,7 @@ from frigate.util.schema import get_config_schema
 from frigate.util.services import (
     Go2rtcStreamIssue,
     find_restricted_go2rtc_exec_changes,
+    find_restricted_go2rtc_interpolation_changes,
     find_restricted_go2rtc_stream_changes,
     get_nvidia_driver_info,
     process_logs,
@@ -657,6 +658,9 @@ def _restricted_go2rtc_response(
         old_go2rtc.get("streams"), new_go2rtc.get("streams"), new_env_vars
     )
     exec_keys = find_restricted_go2rtc_exec_changes(old_go2rtc, new_go2rtc)
+    exec_keys.extend(
+        find_restricted_go2rtc_interpolation_changes(old_go2rtc, new_go2rtc)
+    )
     if not issues and not exec_keys:
         return None
 

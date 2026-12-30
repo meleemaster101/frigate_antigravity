@@ -129,13 +129,19 @@ class OutputProcess(FrigateProcess):
         frame_manager = SharedMemoryFrameManager()
 
         # start a websocket server on 8082
+        class _ReadOnlyWebSocket(WebSocket):
+            max_message_bytes = 1024
+
+            def received_message(self, message) -> None:  # type: ignore[override]
+                self._abort("Rejected inbound data frame on read-only JSMPEG socket")
+
         WebSocketWSGIHandler.http_version = "1.1"
         websocket_server = make_server(
             "127.0.0.1",
             8082,
             server_class=WSGIServer,
             handler_class=WebSocketWSGIRequestHandler,
-            app=OriginCheckedWebSocketApplication(handler_cls=WebSocket),
+            app=OriginCheckedWebSocketApplication(handler_cls=_ReadOnlyWebSocket),
         )
         websocket_server.initialize_websockets_manager()
         websocket_thread = threading.Thread(target=websocket_server.serve_forever)
@@ -194,13 +200,40 @@ class OutputProcess(FrigateProcess):
                 self.config.birdseye = birdseye_config
                 logger.debug("Applied dynamic birdseye config update")
 
-            # user endpoints publish None on this topic and role edits an AuthConfig
+            # user endpoints publish None or {"revoke_user": ...} and role edits an AuthConfig
             while True:
                 auth_topic, auth_config = auth_config_subscriber.check_for_update()
                 if auth_topic is None:
                     break
-                if isinstance(auth_config, AuthConfig):
+                if isinstance(auth_config, dict) and auth_config.get("revoke_user"):
+                    revoked_user = auth_config["revoke_user"]
+                    manager = websocket_server.manager
+                    with manager.lock:
+                        active_ws = list(manager.websockets.values())
+                    for ws in active_ws:
+                        if (getattr(ws, "environ", None) or {}).get(
+                            "HTTP_REMOTE_USER"
+                        ) == revoked_user:
+                            ws._abort(
+                                f"Revoking JSMPEG websocket for user '{revoked_user}'"
+                            )
+                elif isinstance(auth_config, AuthConfig):
                     self.config.auth = auth_config
+                    manager = websocket_server.manager
+                    with manager.lock:
+                        active_ws = list(manager.websockets.values())
+                    for ws in active_ws:
+                        cam_path = (
+                            (getattr(ws, "environ", None) or {})
+                            .get("PATH_INFO", "")
+                            .lstrip("/")
+                        )
+                        if cam_path and not ws_has_camera_access(
+                            ws, cam_path, self.config
+                        ):
+                            ws._abort(
+                                f"Revoking JSMPEG websocket after auth config change ({cam_path})"
+                            )
                     logger.debug("Applied dynamic auth config update")
 
             # drain review updates every iteration, not just when birdseye is

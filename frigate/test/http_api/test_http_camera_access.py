@@ -323,12 +323,16 @@ class TestGo2rtcStreamAccess(BaseTestHttp):
         }
         app = self._make_app(no_roles_config)
 
-        # "myuser" role is not listed in roles_dict — should be allowed everywhere
+        # "myuser" role is not listed in roles_dict — fails closed (403);
+        # built-in "viewer" role (empty allow-list) is allowed.
         for stream in ("front_door", "back_door"):
             resp = self._get_stream(app, stream, role="myuser")
-            assert resp.status_code not in (401, 403), (
-                f"Unconfigured role should not be blocked on '{stream}'; "
-                f"got {resp.status_code}"
+            assert resp.status_code == 403, (
+                f"Unknown role should be denied on '{stream}'; got {resp.status_code}"
+            )
+            viewer_resp = self._get_stream(app, stream, role="viewer")
+            assert viewer_resp.status_code not in (401, 403), (
+                f"viewer role should be allowed on '{stream}'; got {viewer_resp.status_code}"
             )
 
     def test_restricted_role_can_access_allowed_camera(self):
@@ -349,10 +353,19 @@ class TestGo2rtcStreamAccess(BaseTestHttp):
 
     def test_stream_alias_allowed_for_owning_camera(self):
         """Stream alias 'front_door_main' is owned by front_door; limited_user (who
-        is allowed front_door) should be permitted."""
+        is allowed front_door) should be permitted when go2rtc knows the stream."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
         app = self._make_app(_MULTI_CAMERA_CONFIG)
-        # front_door_main is the alias defined in live.streams for front_door
-        resp = self._get_stream(app, "front_door_main", role="limited_user")
+        mock_streams = SimpleNamespace(
+            ok=True,
+            raise_for_status=lambda: None,
+            json=lambda: {"front_door_main": {}},
+        )
+        with patch("frigate.api.auth.requests.get", return_value=mock_streams):
+            # front_door_main is the alias defined in live.streams for front_door
+            resp = self._get_stream(app, "front_door_main", role="limited_user")
         assert resp.status_code not in (401, 403), (
             f"limited_user should be allowed on alias front_door_main; "
             f"got {resp.status_code}"

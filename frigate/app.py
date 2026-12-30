@@ -70,6 +70,7 @@ from frigate.models import (
     RecordingsToDelete,
     Regions,
     ReviewSegment,
+    RevokedToken,
     Timeline,
     Trigger,
     User,
@@ -317,6 +318,7 @@ class FrigateApp:
             RecordingsToDelete,
             Regions,
             ReviewSegment,
+            RevokedToken,
             Timeline,
             User,
             Trigger,
@@ -735,6 +737,10 @@ class FrigateApp:
 
         self.init_auth()
 
+        ws_client = next(
+            (c for c in self.dispatcher.comms if isinstance(c, WebSocketClient)),
+            None,
+        )
         try:
             uvicorn.run(
                 create_fastapi_app(
@@ -752,6 +758,9 @@ class FrigateApp:
                     self.profile_manager,
                     config_holder=self.config_holder,
                     notice_registry=self.notice_registry,
+                    revoke_user_websockets=(
+                        ws_client.revoke_user if ws_client is not None else None
+                    ),
                 ),
                 host="127.0.0.1",
                 port=5001,

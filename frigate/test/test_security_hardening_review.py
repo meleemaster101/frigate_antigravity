@@ -284,13 +284,19 @@ class TestSecurityHardeningHttp(BaseTestHttp):
     def setUp(self):
         super().setUp([User, Event, ReviewSegment])
         auth_api.password_attempts._attempts.clear()
+        auth_api.account_password_attempts._attempts.clear()
+        auth_api.unknown_user_attempts._attempts.clear()
         auth_api.ip_login_attempts._attempts.clear()
+        auth_api.logout_attempts._attempts.clear()
         auth_api.consumed_totp_challenges._consumed.clear()
         self.minimal_config["auth"] = {"enabled": True}
 
     def tearDown(self):
         auth_api.password_attempts._attempts.clear()
+        auth_api.account_password_attempts._attempts.clear()
+        auth_api.unknown_user_attempts._attempts.clear()
         auth_api.ip_login_attempts._attempts.clear()
+        auth_api.logout_attempts._attempts.clear()
         auth_api.consumed_totp_challenges._consumed.clear()
         super().tearDown()
 
@@ -683,6 +689,148 @@ class TestSecurityHardeningHttp(BaseTestHttp):
                 ("front_door",), "legit system prompt"
             )
         )
+
+    def test_wave1_security_hardening(self):
+        import time as _time
+
+        from frigate.api.auth import (
+            create_encoded_jwt,
+            deny_response_for_go2rtc_stream,
+            resolve_role,
+        )
+        from frigate.api.media_auth import check_camera_access, is_role_restricted
+        from frigate.comms.ws import _check_ws_authorization
+        from frigate.util.origin import origin_allowed
+        from frigate.util.services import find_restricted_go2rtc_interpolation_changes
+
+        self.minimal_config["auth"] = {
+            "enabled": True,
+            "roles": {"front_only": ["front_door"]},
+        }
+        self.minimal_config["cameras"]["back_door"] = self.minimal_config["cameras"][
+            "front_door"
+        ]
+        app = self.create_app()
+
+        with AuthTestClient(app) as client:
+            # 1. GET /go2rtc/streams/{ad_hoc} denied for viewer AND admin
+            with patch("frigate.api.auth.requests.get") as mock_get:
+                mock_get.return_value = SimpleNamespace(ok=True, json=lambda: {})
+                for role in ("viewer", "admin"):
+                    r = client.get(
+                        "/go2rtc/streams/exec:id",
+                        headers={"remote-user": role, "remote-role": role},
+                    )
+                    self.assertEqual(r.status_code, 403, role)
+
+            # 2. deny_response_for_go2rtc_stream blocks dst and empty targets
+            req_stub = SimpleNamespace(app=app, headers={"x-go2rtc-stream-proxy": "1"})
+            self.assertEqual(
+                deny_response_for_go2rtc_stream(
+                    "/live/webrtc/api/ws?src=front_door&dst=back_door",
+                    "front_only",
+                    req_stub,
+                ),
+                403,
+            )
+            self.assertEqual(
+                deny_response_for_go2rtc_stream("/live/mse/api/ws", "viewer", req_stub),
+                403,
+            )
+            self.assertIsNone(
+                deny_response_for_go2rtc_stream(
+                    "/live/mse/api/ws?src=front_door", "front_only", req_stub
+                )
+            )
+
+            # 3. Non-stream ${...} interpolation blocked when arbitrary exec disabled
+            with patch(
+                "frigate.util.services.is_go2rtc_arbitrary_exec_allowed",
+                return_value=False,
+            ):
+                changes = find_restricted_go2rtc_interpolation_changes(
+                    {}, {"log": {"level": "${PLUS_API_KEY}"}}
+                )
+                self.assertEqual(changes, ["log.level"])
+
+            # 4. origin_allowed enforces port when explicit port is present
+            self.assertFalse(
+                origin_allowed("http://nas.local:3000", "nas.local", "nas.local:8971")
+            )
+            self.assertTrue(
+                origin_allowed("http://nas.local:8971", "nas.local", "nas.local:8971")
+            )
+            self.assertTrue(origin_allowed("http://[::1]:8971", "[::1]", None))
+
+            # 5. Fail-closed media_auth & WS authz on unknown/empty roles
+            self.assertFalse(
+                check_camera_access("deleted_role", "front_door", app.frigate_config)
+            )
+            self.assertTrue(is_role_restricted("deleted_role", app.frigate_config))
+            self.assertFalse(
+                _check_ws_authorization(
+                    "front_door/ptz",
+                    "",
+                    ",",
+                    app.frigate_config.auth.roles,
+                    {"front_door"},
+                )
+            )
+
+            # 6. resolve_role is deterministic and prioritizes admin
+            proxy_cfg = SimpleNamespace(
+                header_map=SimpleNamespace(role="remote-role", role_map={}),
+                separator=",",
+                default_role="viewer",
+            )
+            self.assertEqual(
+                resolve_role(
+                    {"remote-role": "viewer,admin"},
+                    proxy_cfg,
+                    {"viewer", "admin", "front_only"},
+                ),
+                "admin",
+            )
+
+            # 7. logout revokes BOTH Bearer and cookie and ignores purpose != None
+            now = int(_time.time())
+            tok_bearer = create_encoded_jwt("admin", "admin", now + 3600, app.jwt_token)
+            tok_cookie = create_encoded_jwt("admin", "admin", now + 3601, app.jwt_token)
+            challenge = create_totp_challenge_jwt("admin", app.jwt_token)
+            revoked_users = []
+            app.revoke_user_websockets = revoked_users.append
+            client.cookies.set(app.frigate_config.auth.cookie_name, tok_cookie)
+            client.post("/logout", headers={"authorization": f"Bearer {tok_bearer}"})
+            client.post("/logout", headers={"authorization": f"Bearer {challenge}"})
+            import hashlib
+
+            self.assertTrue(
+                app.revoked_tokens.is_revoked(
+                    hashlib.sha256(tok_bearer.encode()).hexdigest()
+                )
+            )
+            self.assertTrue(
+                app.revoked_tokens.is_revoked(
+                    hashlib.sha256(tok_cookie.encode()).hexdigest()
+                )
+            )
+            self.assertFalse(
+                app.revoked_tokens.is_revoked(
+                    hashlib.sha256(challenge.encode()).hexdigest()
+                )
+            )
+            self.assertIn("admin", revoked_users)
+
+            # 8. Browser GET probe endpoints block cross-site / cookied requests without CSRF
+            client.cookies.set(app.frigate_config.auth.cookie_name, "dummy")
+            for ep in (
+                "/ffprobe?paths=rtsp://10.0.0.1/s",
+                "/ffprobe/snapshot?url=rtsp://10.0.0.1/s",
+                "/reolink/detect?host=10.0.0.1",
+                "/onvif/probe?host=10.0.0.1",
+            ):
+                r = client.get(ep, headers={"sec-fetch-site": "cross-site"})
+                self.assertEqual(r.status_code, 401, ep)
 
 
 if __name__ == "__main__":

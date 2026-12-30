@@ -271,7 +271,9 @@ def check_camera_access(role: str, camera: str, frigate_config: FrigateConfig) -
         return False
 
     roles_dict = frigate_config.auth.roles
-    if not roles_dict.get(role):
+    if role not in roles_dict:
+        return False
+    if not roles_dict[role]:
         return True
 
     all_camera_names = set(frigate_config.cameras.keys())
@@ -280,10 +282,12 @@ def check_camera_access(role: str, camera: str, frigate_config: FrigateConfig) -
 
 
 def is_role_restricted(role: str, frigate_config: FrigateConfig) -> bool:
-    """True if `role` has a non-empty allow-list (i.e. not full-access)."""
+    """True if `role` is restricted (non-empty allow-list or unknown role)."""
     if role == "admin":
         return False
-    return bool(frigate_config.auth.roles.get(role))
+    if role not in frigate_config.auth.roles:
+        return True
+    return bool(frigate_config.auth.roles[role])
 
 
 def deny_response_for_media_uri(

@@ -176,6 +176,11 @@ class User(Model):
         return [cam for cam in allowed if cam in all_camera_names]
 
 
+class RevokedToken(Model):
+    token_digest = CharField(null=False, primary_key=True, max_length=64)
+    expires_at = IntegerField(index=True)
+
+
 class Trigger(Model):
     camera = CharField(max_length=20)
     name = CharField()

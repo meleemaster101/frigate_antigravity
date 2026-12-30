@@ -174,6 +174,23 @@ class TestSessionDefaultsAndMigration(unittest.TestCase):
                 }.issubset(cols)
             )
 
+            tables = {
+                row[0]
+                for row in db.execute_sql(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            self.assertIn("revokedtoken", tables)
+
+            router.rollback()
+            tables_after_043_rb = {
+                row[0]
+                for row in db.execute_sql(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            self.assertNotIn("revokedtoken", tables_after_043_rb)
+
             router.rollback()
             cols_after_rollback = {
                 row[1] for row in db.execute_sql('PRAGMA table_info("user")')
@@ -392,7 +409,8 @@ class TestHttpTotpAndSession(BaseTestHttp):
             client.cookies.clear()
 
             # Replay of the enrollment TOTP code must fail
-            same_code = generate_totp_code(secret)
+            enrolled_step = User.get_by_id("bob").totp_last_step
+            same_code = generate_totp_code(secret, timestamp=enrolled_step * 30)
             replay_resp = client.post(
                 "/login",
                 json={"totp_challenge": challenge, "totp_code": same_code},

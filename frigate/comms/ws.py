@@ -111,12 +111,15 @@ def _check_ws_authorization(
     Returns:
         True if authorized, False if blocked.
     """
-    # Block IPC-only topics unconditionally
-    if topic in _WS_BLOCKED_TOPICS:
+    # Block IPC-only topics unconditionally or non-string topics
+    if not isinstance(topic, str) or topic in _WS_BLOCKED_TOPICS:
         return False
 
-    # No role header: default to viewer (fail-closed)
-    roles = [r.strip() for r in role_header.split(separator)] if role_header else []
+    roles = (
+        [r.strip() for r in role_header.split(separator) if r.strip()]
+        if role_header
+        else []
+    )
 
     # Admin can send anything
     if "admin" in roles:
@@ -125,6 +128,10 @@ def _check_ws_authorization(
     # Read-only topics any authenticated user can send
     if topic in _WS_VIEWER_TOPICS:
         return True
+
+    # Fail closed if no authenticated role header is present
+    if not roles:
+        return False
 
     # Camera-scoped command like "<camera>/ptz": allow when the user's role(s)
     # grant access to that camera.
@@ -135,8 +142,7 @@ def _check_ws_authorization(
         and parts[1] in _WS_CAMERA_COMMAND_TOPICS
     ):
         allowed: set[str] = set()
-        # No role header maps to the default viewer role (e.g. proxy-only setups)
-        for role in roles or ["viewer"]:
+        for role in roles:
             allowed.update(
                 User.get_allowed_cameras(role, roles_config, camera_names or set())
             )
@@ -470,8 +476,13 @@ def _materialize_for_ws(
     return None
 
 
+WS_MAX_MESSAGE_BYTES = 65536
+WS_MAX_CONNECTIONS = 256
+WS_ON_CONNECT_COOLDOWN_S = 5.0
+
+
 class OriginCheckedWebSocketApplication(WebSocketWSGIApplication):  # type: ignore[misc]
-    """ws4py application that rejects cross-origin browser handshakes."""
+    """ws4py application that rejects cross-origin browser handshakes and caps connections."""
 
     def __call__(self, environ: dict[str, Any], start_response: Callable) -> Any:
         if not origin_allowed(
@@ -489,10 +500,23 @@ class OriginCheckedWebSocketApplication(WebSocketWSGIApplication):  # type: igno
             start_response("403 Forbidden", [("Content-Length", "0")])
             return []
 
+        manager = environ.get("ws4py.manager")
+        if manager is not None:
+            with manager.lock:
+                if len(manager.websockets) >= WS_MAX_CONNECTIONS:
+                    logger.warning(
+                        "Rejected websocket handshake: connection limit (%d) reached",
+                        WS_MAX_CONNECTIONS,
+                    )
+                    start_response("503 Service Unavailable", [("Content-Length", "0")])
+                    return []
+
         return super().__call__(environ, start_response)
 
 
 class WebSocket(WebSocket_):  # type: ignore[misc]
+    max_message_bytes = WS_MAX_MESSAGE_BYTES
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._send_queue: queue.Queue[tuple[Any, bool] | None] = queue.Queue(
@@ -500,6 +524,27 @@ class WebSocket(WebSocket_):  # type: ignore[misc]
         )
         self._writer: threading.Thread | None = None
         self._aborted = False
+        self._inbound_bytes = 0
+
+    def process(self, bytes: bytes) -> bool:
+        """Enforce a strict inbound payload/fragmentation size cap."""
+        if bytes:
+            self._inbound_bytes += len(bytes)
+            if self._inbound_bytes > self.max_message_bytes + 4096:
+                self._abort("Websocket client exceeded maximum inbound message size")
+                return False
+        result = super().process(bytes)
+        stream = getattr(self, "stream", None)
+        stream_msg = getattr(stream, "message", None)
+        if stream_msg is not None and getattr(stream_msg, "data", None) is not None:
+            if len(stream_msg.data) > self.max_message_bytes:
+                self._abort("Websocket client exceeded maximum inbound message size")
+                return False
+        if stream is None or (
+            stream_msg is None and not getattr(stream, "has_message", False)
+        ):
+            self._inbound_bytes = 0
+        return result
 
     def opened(self) -> None:
         """Set a send timeout on the socket and start this client's writer thread."""
@@ -582,9 +627,22 @@ class WebSocketClient(Communicator):
     def __init__(self, config: FrigateConfig) -> None:
         self.config = config
         self.websocket_server: WSGIServer | None = None
+        self._zones_cache: tuple[int, set[str]] | None = None
 
     def subscribe(self, receiver: Callable) -> None:
         self._dispatcher = receiver
+
+    def revoke_user(self, username: str) -> None:
+        """Disconnect any active WebSocket sessions belonging to ``username``."""
+        if not username or self.websocket_server is None:
+            return
+        manager = self.websocket_server.manager
+        with manager.lock:
+            websockets = list(manager.websockets.values())
+        for ws in websockets:
+            environ = getattr(ws, "environ", None) or {}
+            if environ.get("HTTP_REMOTE_USER") == username:
+                ws._abort(f"Revoking active websocket session for user '{username}'")
 
     def start(self) -> None:
         """Start the websocket client."""
@@ -594,20 +652,54 @@ class WebSocketClient(Communicator):
         class _WebSocketHandler(WebSocket):
             receiver = self._dispatcher
 
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                self._last_on_connect = float("-inf")
+
             def received_message(self, message: WebSocket.received_message) -> None:  # type: ignore[name-defined]
+                import time
+
+                self._inbound_bytes = 0
+                raw_data = message.data
+                if isinstance(raw_data, (bytes, bytearray)):
+                    if len(raw_data) > WS_MAX_MESSAGE_BYTES:
+                        self._abort("Websocket message exceeded maximum size")
+                        return
+                    text = raw_data.decode("utf-8", errors="replace")
+                else:
+                    text = str(raw_data)
+                    if (
+                        len(text.encode("utf-8", errors="replace"))
+                        > WS_MAX_MESSAGE_BYTES
+                    ):
+                        self._abort("Websocket message exceeded maximum size")
+                        return
+
                 try:
-                    json_message = json.loads(message.data.decode("utf-8"))
+                    parsed = json.loads(text)
+                    if not isinstance(parsed, dict):
+                        raise ValueError("WebSocket message must be a JSON object")
                     json_message = {
-                        "topic": json_message.get("topic"),
-                        "payload": json_message.get("payload"),
+                        "topic": parsed.get("topic"),
+                        "payload": parsed.get("payload"),
                     }
                 except Exception:
                     logger.warning(
-                        f"Unable to parse websocket message as valid json: {message.data.decode('utf-8')}"
+                        "Unable to parse websocket message as valid json: %s",
+                        text[:256],
                     )
                     return
 
                 topic = json_message["topic"]
+                if not isinstance(topic, str):
+                    logger.warning("Ignoring websocket message with non-string topic")
+                    return
+
+                if topic == "onConnect":
+                    now = time.monotonic()
+                    if now - self._last_on_connect < WS_ON_CONNECT_COOLDOWN_S:
+                        return
+                    self._last_on_connect = now
 
                 # Authorization check (skip when environ is None — direct internal connection)
                 role_header = (
@@ -651,6 +743,14 @@ class WebSocketClient(Communicator):
         )
         self.websocket_thread.start()
 
+    def _get_all_zones(self) -> set[str]:
+        cfg_id = id(self.config)
+        if self._zones_cache is not None and self._zones_cache[0] == cfg_id:
+            return self._zones_cache[1]
+        zones = _collect_zone_names(self.config)
+        self._zones_cache = (cfg_id, zones)
+        return zones
+
     def publish(self, topic: str, payload: Any, _: bool = False) -> None:
         if self.websocket_server is None:
             logger.debug("Skipping message, websocket not connected yet")
@@ -669,7 +769,7 @@ class WebSocketClient(Communicator):
             return
 
         all_cameras = set(self.config.cameras.keys())
-        all_zones = _collect_zone_names(self.config)
+        all_zones = self._get_all_zones()
         scope = _classify_outbound(topic, all_cameras, all_zones)
 
         if scope[0] == "drop":
@@ -692,12 +792,18 @@ class WebSocketClient(Communicator):
         with manager.lock:
             websockets = list(manager.websockets.values())
 
+        role_cache: dict[str | None, str | None] = {}
         for ws in websockets:
             if getattr(ws, "terminated", False):
                 continue
-            message = _materialize_for_ws(
-                ws, topic, ws_message, scope, parsed_payload, self.config
-            )
+            role_key = _ws_role_header(ws)
+            if role_key in role_cache:
+                message = role_cache[role_key]
+            else:
+                message = _materialize_for_ws(
+                    ws, topic, ws_message, scope, parsed_payload, self.config
+                )
+                role_cache[role_key] = message
             if message is None:
                 continue
             ws.send(message)

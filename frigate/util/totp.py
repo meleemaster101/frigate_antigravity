@@ -116,63 +116,104 @@ def _derive_fernet_key(raw: str) -> bytes:
     return base64.urlsafe_b64encode(hashlib.sha256(raw.encode("utf-8")).digest())
 
 
+_totp_key_cache_lock = threading.Lock()
+_totp_key_cache: tuple[tuple[str, str | None, int | None, int | None], bytes] | None = (
+    None
+)
+
+
+def _stat_mtime_ns(path: str) -> int | None:
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
 def _load_or_create_totp_key() -> bytes | None:
     """Load a dedicated Fernet key for encrypting TOTP secrets at rest.
 
     Kept strictly separate from JWT_SECRET so rotating the JWT secret never
     breaks enrolled 2FA devices. Never generates an ephemeral key on failure.
     """
-    raw_env = os.environ.get(TOTP_ENCRYPTION_KEY_ENV_VAR)
-    if raw_env:
-        return _derive_fernet_key(raw_env.strip())
+    global _totp_key_cache
 
+    raw_env = os.environ.get(TOTP_ENCRYPTION_KEY_ENV_VAR)
     secret_file = os.path.join("/run/secrets", TOTP_ENCRYPTION_KEY_ENV_VAR)
-    if os.path.isfile(secret_file):
+    key_file = os.path.join(CONFIG_DIR, ".totp_key")
+    cache_key = (
+        key_file,
+        raw_env,
+        _stat_mtime_ns(secret_file),
+        _stat_mtime_ns(key_file),
+    )
+
+    with _totp_key_cache_lock:
+        if _totp_key_cache is not None and _totp_key_cache[0] == cache_key:
+            return _totp_key_cache[1]
+
+    loaded: bytes | None = None
+    if raw_env:
+        loaded = _derive_fernet_key(raw_env.strip())
+    elif os.path.isfile(secret_file):
         try:
             with open(secret_file) as f:
                 raw_secret = f.read().strip()
             if raw_secret:
-                return _derive_fernet_key(raw_secret)
+                loaded = _derive_fernet_key(raw_secret)
         except OSError:
             logger.warning("Unable to read TOTP encryption key from %s", secret_file)
 
-    key_file = os.path.join(CONFIG_DIR, ".totp_key")
-    if os.path.isfile(key_file):
+    if loaded is None and os.path.isfile(key_file):
         try:
             with open(key_file, "rb") as f:
                 key = f.read().strip()
             if key:
-                return key
+                loaded = key
+            else:
+                return None
         except OSError:
             logger.warning("Unable to read TOTP encryption key from %s", key_file)
             return None
 
-    new_key = Fernet.generate_key()
-    try:
-        fd = os.open(
-            key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
-        )
-        with os.fdopen(fd, "wb") as f:
-            f.write(new_key)
-        chown_to_runtime(key_file)
-        return new_key
-    except FileExistsError:
+    if loaded is None:
+        new_key = Fernet.generate_key()
         try:
-            with open(key_file, "rb") as f:
-                key = f.read().strip()
-            return key or None
+            fd = os.open(
+                key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+            )
+            with os.fdopen(fd, "wb") as f:
+                f.write(new_key)
+            chown_to_runtime(key_file)
+            loaded = new_key
+        except FileExistsError:
+            try:
+                with open(key_file, "rb") as f:
+                    key = f.read().strip()
+                loaded = key or None
+            except OSError:
+                logger.warning(
+                    "Unable to read existing TOTP encryption key at %s", key_file
+                )
+                return None
         except OSError:
             logger.warning(
-                "Unable to read existing TOTP encryption key at %s", key_file
+                "Unable to write TOTP encryption key to %s; 2FA setup will fail until the key is writable or %s is configured.",
+                key_file,
+                TOTP_ENCRYPTION_KEY_ENV_VAR,
             )
             return None
-    except OSError:
-        logger.warning(
-            "Unable to write TOTP encryption key to %s; 2FA setup will fail until the key is writable or %s is configured.",
+
+    if loaded is not None:
+        updated_key = (
             key_file,
-            TOTP_ENCRYPTION_KEY_ENV_VAR,
+            raw_env,
+            _stat_mtime_ns(secret_file),
+            _stat_mtime_ns(key_file),
         )
-        return None
+        with _totp_key_cache_lock:
+            _totp_key_cache = (updated_key, loaded)
+
+    return loaded
 
 
 def encrypt_totp_secret(secret: str) -> str:
@@ -301,27 +342,67 @@ class TotpAttemptTracker:
         cutoff = now - self._window_seconds
         recent = [ts for ts in self._attempts.get(username, []) if ts > cutoff]
         if recent:
+            self._attempts.pop(username, None)
             self._attempts[username] = recent
         else:
             self._attempts.pop(username, None)
         return recent
+
+    def _evict_if_full(self, now: float) -> None:
+        if len(self._attempts) < self._max_users:
+            return
+        cutoff = now - self._window_seconds
+        expired = [
+            key
+            for key, timestamps in self._attempts.items()
+            if not any(ts > cutoff for ts in timestamps)
+        ]
+        for key in expired:
+            del self._attempts[key]
+        while len(self._attempts) >= self._max_users:
+            oldest = next(iter(self._attempts))
+            del self._attempts[oldest]
 
     def is_locked(self, username: str, now: float | None = None) -> bool:
         ts = time.time() if now is None else now
         with self._lock:
             return len(self._prune(username, ts)) >= self._max_attempts
 
+    def try_acquire(self, username: str, now: float | None = None) -> bool:
+        """Atomically check lockout and reserve one attempt slot if unlocked."""
+        ts = time.time() if now is None else now
+        with self._lock:
+            recent = self._prune(username, ts)
+            if len(recent) >= self._max_attempts:
+                return False
+            if username not in self._attempts:
+                self._evict_if_full(ts)
+            recent.append(ts)
+            self._attempts.pop(username, None)
+            self._attempts[username] = recent
+            return True
+
+    def release_one(self, username: str, ts: float) -> None:
+        """Release a single previously reserved attempt timestamp."""
+        with self._lock:
+            timestamps = self._attempts.get(username)
+            if not timestamps:
+                return
+            try:
+                timestamps.remove(ts)
+            except ValueError:
+                return
+            if not timestamps:
+                del self._attempts[username]
+
     def record_failure(self, username: str, now: float | None = None) -> None:
         ts = time.time() if now is None else now
         with self._lock:
             recent = self._prune(username, ts)
-            if (
-                username not in self._attempts
-                and len(self._attempts) >= self._max_users
-            ):
-                oldest = next(iter(self._attempts))
-                del self._attempts[oldest]
+            if username not in self._attempts:
+                self._evict_if_full(ts)
             recent.append(ts)
+            self._attempts.pop(username, None)
             self._attempts[username] = recent
 
     def reset(self, username: str) -> None:
@@ -385,6 +466,27 @@ class RevokedTokenStore:
         for digest in expired:
             del self._revoked[digest]
 
+    def load_from_db(self, now: float | None = None) -> None:
+        """Hydrate unexpired revocations from SQLite and delete expired rows."""
+        ts = int(time.time() if now is None else now)
+        try:
+            from frigate.models import RevokedToken
+
+            RevokedToken.delete().where(RevokedToken.expires_at <= ts).execute()
+            rows = (
+                RevokedToken.select(RevokedToken.token_digest, RevokedToken.expires_at)
+                .where(RevokedToken.expires_at > ts)
+                .order_by(RevokedToken.expires_at.desc())
+                .limit(self._max_entries)
+            )
+            loaded = {row.token_digest: int(row.expires_at) for row in rows}
+        except Exception:
+            return
+
+        with self._lock:
+            self._prune(ts)
+            self._revoked.update(loaded)
+
     def revoke(self, token_digest: str, exp: int, now: float | None = None) -> None:
         if not token_digest:
             return
@@ -397,6 +499,15 @@ class RevokedTokenStore:
                 oldest = next(iter(self._revoked))
                 del self._revoked[oldest]
             self._revoked[token_digest] = exp
+
+        try:
+            from frigate.models import RevokedToken
+
+            RevokedToken.insert(
+                token_digest=token_digest, expires_at=int(exp)
+            ).on_conflict_replace().execute()
+        except Exception:
+            pass
 
     def is_revoked(self, token_digest: str, now: float | None = None) -> bool:
         if not token_digest:

@@ -11,6 +11,7 @@ import re
 import secrets
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from email.utils import formatdate
 from pathlib import Path
@@ -347,13 +348,52 @@ totp_attempts = TotpAttemptTracker()
 password_attempts = TotpAttemptTracker(
     max_attempts=10, window_seconds=300, max_users=5000
 )
+account_password_attempts = TotpAttemptTracker(
+    max_attempts=20, window_seconds=300, max_users=5000
+)
+unknown_user_attempts = TotpAttemptTracker(
+    max_attempts=10, window_seconds=300, max_users=5000
+)
 ip_login_attempts = TotpAttemptTracker(
     max_attempts=30, window_seconds=300, max_users=5000
 )
+logout_attempts = TotpAttemptTracker(max_attempts=60, window_seconds=60, max_users=5000)
 consumed_totp_challenges = ConsumedChallengeStore()
 _MAX_TOTP_USER_LOCKS = 1000
 _totp_user_locks_guard = threading.Lock()
 _totp_user_locks: dict[str, threading.Lock] = {}
+_go2rtc_streams_cache_lock = threading.Lock()
+_PBKDF2_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="auth_pbkdf2")
+_PBKDF2_SEMAPHORE = threading.BoundedSemaphore(8)
+
+
+def _run_pbkdf2(fn, *args, **kwargs):
+    """Run PBKDF2 hashing/verification on a small dedicated pool to protect /auth."""
+    if not _PBKDF2_SEMAPHORE.acquire(blocking=False):
+        return None
+    try:
+        return _PBKDF2_EXECUTOR.submit(fn, *args, **kwargs).result()
+    finally:
+        _PBKDF2_SEMAPHORE.release()
+
+
+def _revoke_user_websockets(request: Request, username: str) -> None:
+    """Close active WebSocket connections for ``username`` in-process and in output process."""
+    if not username:
+        return
+    callback = getattr(request.app, "revoke_user_websockets", None)
+    if callable(callback):
+        try:
+            callback(username)
+        except Exception:
+            logger.exception("Failed to revoke active websockets for %s", username)
+    config_publisher = getattr(request.app, "config_publisher", None)
+    publisher = getattr(config_publisher, "publisher", None)
+    if publisher is not None:
+        try:
+            publisher.publish("config/auth", {"revoke_user": username})
+        except Exception:
+            logger.exception("Failed to publish websocket revocation for %s", username)
 
 
 def _get_totp_user_lock(username: str) -> threading.Lock:
@@ -756,9 +796,13 @@ def resolve_role(
         # A mapped role that was deleted or renamed denies rather than
         # widening to the default role
         if matched_roles:
-            resolved = next(
-                (r for r in config_roles if r.lower() in matched_roles), "none"
-            )
+            ordered_roles = sorted(config_roles)
+            if "admin" in ordered_roles and "admin" in matched_roles:
+                resolved = "admin"
+            else:
+                resolved = next(
+                    (r for r in ordered_roles if r.lower() in matched_roles), "none"
+                )
             logger.debug("Resolved role (with role_map) to '%s'.", resolved)
             return resolved
 
@@ -775,10 +819,14 @@ def resolve_role(
     ]
     logger.debug("Parsed roles directly from header: %s", roles_from_header)
 
-    resolved = next(
-        (r for r in config_roles if r.lower() in roles_from_header),
-        validated_default,
-    )
+    roles_by_lower = {r.lower(): r for r in sorted(config_roles)}
+    if "admin" in roles_by_lower and "admin" in roles_from_header:
+        resolved = roles_by_lower["admin"]
+    else:
+        resolved = next(
+            (roles_by_lower[r] for r in roles_from_header if r in roles_by_lower),
+            validated_default,
+        )
     if resolved == validated_default and roles_from_header:
         logger.debug(
             "Provided proxy role header values '%s' did not contain a valid role. Using validated default role '%s'.",
@@ -1076,31 +1124,46 @@ def profile(request: Request):
     description="Logs out the current user by revoking the presented session token server-side and clearing the session cookie. After logout, subsequent requests will require re-authentication.",
 )
 def logout(request: Request):
+    remote_addr = get_remote_addr(request)
+    if not logout_attempts.try_acquire(remote_addr, time.time()):
+        return JSONResponse(
+            content={"message": "Too many logout requests. Try again later."},
+            status_code=429,
+        )
+
     auth_config: AuthConfig = request.app.frigate_config.auth
     revoked_tokens = getattr(request.app, "revoked_tokens", None)
 
-    encoded_token = None
+    presented_tokens: list[str] = []
     auth_header = request.headers.get("authorization", "")
     if auth_header.startswith("Bearer "):
-        encoded_token = auth_header.removeprefix("Bearer ").strip()
-    elif auth_config.cookie_name in request.cookies:
-        encoded_token = request.cookies[auth_config.cookie_name]
+        bearer_token = auth_header.removeprefix("Bearer ").strip()
+        if bearer_token:
+            presented_tokens.append(bearer_token)
+    cookie_token = request.cookies.get(auth_config.cookie_name)
+    if cookie_token and cookie_token not in presented_tokens:
+        presented_tokens.append(cookie_token)
 
-    if (
-        encoded_token
-        and revoked_tokens is not None
-        and getattr(request.app, "jwt_token", None) is not None
-    ):
-        try:
-            decoded = jwt.decode(
-                encoded_token, request.app.jwt_token, algorithms=["HS256"]
-            )
-            exp = int(decoded.claims.get("exp", 0))
-            if exp > 0:
-                digest = hashlib.sha256(encoded_token.encode("utf-8")).hexdigest()
-                revoked_tokens.revoke(digest, exp)
-        except Exception:
-            pass
+    revoked_users: set[str] = set()
+    jwt_token = getattr(request.app, "jwt_token", None)
+    if presented_tokens and revoked_tokens is not None and jwt_token is not None:
+        for encoded_token in presented_tokens:
+            try:
+                decoded = jwt.decode(encoded_token, jwt_token, algorithms=["HS256"])
+                if decoded.claims.get("purpose") is not None:
+                    continue
+                exp = int(decoded.claims.get("exp", 0))
+                if exp > 0:
+                    digest = hashlib.sha256(encoded_token.encode("utf-8")).hexdigest()
+                    revoked_tokens.revoke(digest, exp)
+                sub = decoded.claims.get("sub")
+                if isinstance(sub, str) and sub:
+                    revoked_users.add(sub)
+            except Exception:
+                pass
+
+    for username in revoked_users:
+        _revoke_user_websockets(request, username)
 
     base_path = _sanitize_ingress_path(request.headers.get("x-ingress-path", ""))
     response = JSONResponse(
@@ -1177,6 +1240,20 @@ def login(request: Request, body: AppPostLoginBody):
             )
 
         with _get_totp_user_lock(username):
+            now = time.time()
+            if totp_attempts.is_locked(username, now):
+                logger.warning(
+                    "TOTP verification rate-limited for user '%s' from %s",
+                    username,
+                    remote_addr,
+                )
+                return JSONResponse(
+                    content={
+                        "message": "Too many failed verification attempts. Try again later."
+                    },
+                    status_code=429,
+                )
+
             if challenge_jti is not None and consumed_totp_challenges.is_consumed(
                 challenge_jti, now
             ):
@@ -1324,9 +1401,7 @@ def login(request: Request, body: AppPostLoginBody):
     attempt_key = f"{user}|{remote_addr}"
     now = time.time()
 
-    if ip_login_attempts.is_locked(remote_addr, now) or password_attempts.is_locked(
-        attempt_key, now
-    ):
+    if not ip_login_attempts.try_acquire(remote_addr, now):
         logger.warning("Login rate-limited for user '%s' from %s", user, remote_addr)
         return JSONResponse(
             content={"message": "Too many failed login attempts. Try again later."},
@@ -1336,18 +1411,64 @@ def login(request: Request, body: AppPostLoginBody):
     try:
         db_user = User.get_by_id(user)
     except DoesNotExist:
+        # Use the same 10-attempt per (user, IP) threshold as existing users
+        # so lockout status codes do not enumerate valid usernames, while
+        # keeping bogus usernames out of password_attempts.
+        if not unknown_user_attempts.try_acquire(attempt_key, now):
+            logger.warning(
+                "Login rate-limited for unknown user '%s' from %s", user, remote_addr
+            )
+            return JSONResponse(
+                content={"message": "Too many failed login attempts. Try again later."},
+                status_code=429,
+            )
         # Hash anyway so response timing doesn't reveal which usernames exist.
-        # Record only in the per-IP tracker so bogus usernames cannot evict
-        # known-user lockout entries from password_attempts.
-        hash_password(password, iterations=auth_config.hash_iterations)
-        ip_login_attempts.record_failure(remote_addr, now)
+        hashed = _run_pbkdf2(
+            hash_password, password, iterations=auth_config.hash_iterations
+        )
+        if hashed is None:
+            unknown_user_attempts.release_one(attempt_key, now)
+            ip_login_attempts.release_one(remote_addr, now)
+            return JSONResponse(
+                content={
+                    "message": "Too many concurrent login requests. Try again later."
+                },
+                status_code=429,
+            )
         logger.warning(f"Login failed for unknown user '{user}' from {remote_addr}")
         failed_logins.record(user, now)
         return JSONResponse(content={"message": "Login failed"}, status_code=401)
 
+    if not password_attempts.try_acquire(attempt_key, now):
+        logger.warning("Login rate-limited for user '%s' from %s", user, remote_addr)
+        return JSONResponse(
+            content={"message": "Too many failed login attempts. Try again later."},
+            status_code=429,
+        )
+    if not account_password_attempts.try_acquire(user, now):
+        password_attempts.release_one(attempt_key, now)
+        logger.warning(
+            "Account login rate-limited for user '%s' from %s", user, remote_addr
+        )
+        return JSONResponse(
+            content={"message": "Too many failed login attempts. Try again later."},
+            status_code=429,
+        )
+
     password_hash = db_user.password_hash
-    if verify_password(password, password_hash):
+    password_ok = _run_pbkdf2(verify_password, password, password_hash)
+    if password_ok is None:
+        account_password_attempts.release_one(user, now)
+        password_attempts.release_one(attempt_key, now)
+        ip_login_attempts.release_one(remote_addr, now)
+        return JSONResponse(
+            content={"message": "Too many concurrent login requests. Try again later."},
+            status_code=429,
+        )
+    if password_ok:
         password_attempts.reset(attempt_key)
+        account_password_attempts.reset(user)
+        ip_login_attempts.release_one(remote_addr, now)
         role = db_user.role
         if role not in auth_config.roles:
             logger.warning(
@@ -1376,8 +1497,6 @@ def login(request: Request, body: AppPostLoginBody):
 
         return _issue_session_response(user, role)
 
-    password_attempts.record_failure(attempt_key, now)
-    ip_login_attempts.record_failure(remote_addr, now)
     logger.warning(
         f"Login failed for user '{user}' (invalid password) from {remote_addr}"
     )
@@ -1462,6 +1581,7 @@ def delete_user(request: Request, username: str):
 
     User.delete_by_id(username)
     refresh_user_session(request, username)
+    _revoke_user_websockets(request, username)
     request.app.config_publisher.publisher.publish("config/auth", None)
     return JSONResponse(content={"success": True})
 
@@ -1565,6 +1685,34 @@ async def update_password(
 
     await asyncio.to_thread(_persist_password)
 
+    revoked_tokens = getattr(request.app, "revoked_tokens", None)
+    jwt_token = getattr(request.app, "jwt_token", None)
+    if revoked_tokens is not None and jwt_token is not None:
+        old_tokens: list[str] = []
+        auth_header = request.headers.get("authorization", "")
+        if auth_header.startswith("Bearer "):
+            old_bearer = auth_header.removeprefix("Bearer ").strip()
+            if old_bearer:
+                old_tokens.append(old_bearer)
+        old_cookie = request.cookies.get(auth_config.cookie_name)
+        if old_cookie and old_cookie not in old_tokens:
+            old_tokens.append(old_cookie)
+        for old_tok in old_tokens:
+            try:
+                decoded = jwt.decode(old_tok, jwt_token, algorithms=["HS256"])
+                if (
+                    decoded.claims.get("purpose") is None
+                    and decoded.claims.get("sub") == username
+                ):
+                    exp = int(decoded.claims.get("exp", 0))
+                    if exp > 0:
+                        revoked_tokens.revoke(
+                            hashlib.sha256(old_tok.encode("utf-8")).hexdigest(), exp
+                        )
+            except Exception:
+                pass
+    _revoke_user_websockets(request, username)
+
     response = JSONResponse(content={"success": True})
 
     # If user changed their own password, issue a new JWT to keep them logged in
@@ -1627,6 +1775,7 @@ async def update_role(
 
     User.set_by_id(username, {User.role: body.role})
     refresh_user_session(request, username)
+    _revoke_user_websockets(request, username)
     request.app.config_publisher.publisher.publish("config/auth", None)
     return JSONResponse(content={"success": True})
 
@@ -1791,6 +1940,15 @@ async def enable_totp(request: Request, username: str, body: AppPostTotpEnableBo
 
     def _verify_and_activate() -> tuple[str, int, Any]:
         with _get_totp_user_lock(username):
+            now_inner = time.time()
+            if totp_attempts.is_locked(username, now_inner):
+                return (
+                    "error",
+                    429,
+                    {
+                        "message": "Too many failed verification attempts. Try again later."
+                    },
+                )
             try:
                 user = User.get_by_id(username)
             except DoesNotExist:
@@ -2156,27 +2314,33 @@ def _is_existing_go2rtc_stream(request: Request, stream_name: str) -> bool:
     if cached is not None and cached[0] > now:
         return stream_name in cached[1]
 
-    # streams added at runtime through PUT /go2rtc/streams only exist in go2rtc
-    try:
-        r = requests.get("http://127.0.0.1:1984/api/streams", timeout=2)
-    except requests.RequestException:
-        logger.warning("Unable to fetch streams from go2rtc to authorize request")
-        return False
+    with _go2rtc_streams_cache_lock:
+        now = time.monotonic()
+        cached = getattr(request.app, "_go2rtc_streams_cache", None)
+        if cached is not None and cached[0] > now:
+            return stream_name in cached[1]
 
-    if not r.ok:
-        return False
+        # streams added at runtime through PUT /go2rtc/streams only exist in go2rtc
+        try:
+            r = requests.get("http://127.0.0.1:1984/api/streams", timeout=2)
+        except requests.RequestException:
+            logger.warning("Unable to fetch streams from go2rtc to authorize request")
+            return False
 
-    try:
-        streams = frozenset(r.json().keys())
-    except (ValueError, AttributeError):
-        return False
+        if not r.ok:
+            return False
 
-    request.app._go2rtc_streams_cache = (now + GO2RTC_STREAMS_CACHE_TTL, streams)
-    return stream_name in streams
+        try:
+            streams = frozenset(r.json().keys())
+        except (ValueError, AttributeError):
+            return False
+
+        request.app._go2rtc_streams_cache = (now + GO2RTC_STREAMS_CACHE_TTL, streams)
+        return stream_name in streams
 
 
 # nginx proxies these paths straight to go2rtc with authentication-only checks
-# (see auth_request.conf). Each names the desired stream via the `src` query
+# (see auth_request.conf). Each names the desired stream via the `src`/`dst` query
 # param, so the camera-level check must happen here in the `/auth` subrequest —
 # `require_go2rtc_stream_access` only guards the REST `/go2rtc/streams/{name}`
 # endpoint, not these proxied live-stream paths. The nginx locations are prefix
@@ -2220,9 +2384,9 @@ def deny_response_for_go2rtc_stream(
 ) -> int | None:
     """Block go2rtc live-stream requests the current role may not make.
 
-    Returns 403 when any `src` named in `original_url` is not an existing go2rtc
-    stream (for every role), or when it resolves to a camera outside a
-    restricted role's allow-list (or no `src` is provided for such a role),
+    Returns 403 when no `src`/`dst` target is provided, when any `src` or `dst`
+    named in `original_url` is not an existing go2rtc stream (for every role),
+    or when it resolves to a camera outside a restricted role's allow-list,
     otherwise None. Mirrors the resolution logic in
     `require_go2rtc_stream_access` so substream names map to their owning
     camera correctly.
@@ -2235,22 +2399,21 @@ def deny_response_for_go2rtc_stream(
         return None
 
     frigate_config = request.app.frigate_config
-    sources = parse_qs(query, keep_blank_values=True).get("src", [])
+    qs = parse_qs(query, keep_blank_values=True)
+    stream_targets = [*qs.get("src", []), *qs.get("dst", [])]
 
-    # an unknown src would make go2rtc create an ad hoc stream from it, which
+    if not stream_targets:
+        return 403
+
+    # an unknown src/dst would make go2rtc create an ad hoc stream from it, which
     # bypasses the restricted-source checks on PUT /go2rtc/streams
-    for src in sources:
-        if not _is_existing_go2rtc_stream(request, src):
+    for target in stream_targets:
+        if not _is_existing_go2rtc_stream(request, target):
             return 403
 
     # admin and full-access roles (no allow-list) bypass the camera check
     if not role or not is_role_restricted(role, frigate_config):
         return None
-
-    if not sources:
-        # a stream-proxy request naming no stream has nothing legitimate to
-        # show a restricted user
-        return 403
 
     allowed_cameras = set(
         User.get_allowed_cameras(
@@ -2260,9 +2423,9 @@ def deny_response_for_go2rtc_stream(
         )
     )
 
-    # deny if any requested source resolves outside the allow-list
-    for src in sources:
-        if not (_get_stream_owner_cameras(request, src) & allowed_cameras):
+    # deny if any requested source/destination resolves outside the allow-list
+    for target in stream_targets:
+        if not (_get_stream_owner_cameras(request, target) & allowed_cameras):
             return 403
 
     return None
@@ -2289,15 +2452,29 @@ async def require_go2rtc_stream_access(
 
         raise HTTPException(status_code=current_user.status_code, detail=detail)
 
+    # Block ad-hoc stream creation for every role (including admin and viewer).
+    if not _is_existing_go2rtc_stream(request, stream_name):
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied to stream.",
+        )
+
     role = current_user["role"]
     all_camera_names = set(request.app.frigate_config.cameras.keys())
     roles_dict = request.app.frigate_config.auth.roles
-    allowed_cameras = User.get_allowed_cameras(role, roles_dict, all_camera_names)
 
-    # Admin or full access bypasses
-    if role == "admin" or not roles_dict.get(role):
+    # Admin bypasses camera scoping; unknown roles fail closed.
+    if role == "admin":
+        return
+    if role not in roles_dict:
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied to camera.",
+        )
+    if not roles_dict[role]:
         return
 
+    allowed_cameras = User.get_allowed_cameras(role, roles_dict, all_camera_names)
     owner_cameras = _get_stream_owner_cameras(request, stream_name)
 
     if owner_cameras & set(allowed_cameras):

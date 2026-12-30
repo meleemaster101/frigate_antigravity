@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+from io import StringIO
 from typing import Any
 
 from ruamel.yaml import YAML
@@ -171,6 +172,57 @@ for name in list(go2rtc_config.get("streams", {})):
             del go2rtc_config["streams"][name]
             continue
 
+
+def _strip_go2rtc_interpolations(obj: Any, prefix: str = "") -> Any:
+    """Remove keys/values containing go2rtc '${' expansion syntax."""
+    if isinstance(obj, dict):
+        cleaned: dict[Any, Any] = {}
+        for key, value in obj.items():
+            key_str = str(key)
+            path = f"{prefix}.{key_str}" if prefix else key_str
+            if prefix == "" and key_str == "streams":
+                cleaned[key] = value
+                continue
+            if "${" in key_str:
+                print(
+                    f"[ERROR] Removed go2rtc key '{path}' because it uses restricted '${{...}}' interpolation."
+                )
+                continue
+            sanitized = _strip_go2rtc_interpolations(value, path)
+            if sanitized is not _DROP_VALUE:
+                cleaned[key] = sanitized
+        return cleaned
+    if isinstance(obj, list):
+        cleaned_list = []
+        for idx, item in enumerate(obj):
+            sanitized = _strip_go2rtc_interpolations(item, f"{prefix}[{idx}]")
+            if sanitized is not _DROP_VALUE:
+                cleaned_list.append(sanitized)
+        return cleaned_list
+    if isinstance(obj, str) and "${" in obj:
+        print(
+            f"[ERROR] Removed go2rtc value at '{prefix}' because it uses restricted '${{...}}' interpolation."
+        )
+        return _DROP_VALUE
+    return obj
+
+
+_DROP_VALUE = object()
+
+
+def _positive_int(value: Any, default: int, max_value: int = 16384) -> int:
+    if (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 0 < value <= max_value
+    ):
+        return value
+    return default
+
+
+if not is_go2rtc_arbitrary_exec_allowed():
+    go2rtc_config = _strip_go2rtc_interpolations(go2rtc_config)
+
 # add transcoded live streams; a user stream with the same name wins here and
 # fails Frigate's config validation
 transcoded_streams = raw_transcode_streams(config)
@@ -185,14 +237,26 @@ if transcoded_streams:
 # add birdseye restream stream if enabled
 if config.get("birdseye", {}).get("restream", False):
     birdseye: dict[str, Any] = config.get("birdseye")
+    birdseye_width = _positive_int(birdseye.get("width", 1280), 1280)
+    birdseye_height = _positive_int(birdseye.get("height", 720), 720)
 
-    input = f"-f rawvideo -pix_fmt yuv420p -video_size {birdseye.get('width', 1280)}x{birdseye.get('height', 720)} -r 10 -i {BIRDSEYE_PIPE}"
+    input = f"-f rawvideo -pix_fmt yuv420p -video_size {birdseye_width}x{birdseye_height} -r 10 -i {BIRDSEYE_PIPE}"
     ffmpeg_cmd = f"exec:{parse_preset_hardware_acceleration_encode(ffmpeg_path, config.get('ffmpeg', {}).get('hwaccel_args', ''), input, '-rtsp_transport tcp -f rtsp {output}')}"
 
     if go2rtc_config.get("streams"):
         go2rtc_config["streams"]["birdseye"] = ffmpeg_cmd
     else:
         go2rtc_config["streams"] = {"birdseye": ffmpeg_cmd}
+
+buffer = StringIO()
+yaml.dump(go2rtc_config, buffer)
+rendered_yaml = buffer.getvalue()
+if not is_go2rtc_arbitrary_exec_allowed() and "${" in rendered_yaml:
+    print(
+        "[ERROR] Refusing to write /dev/shm/go2rtc.yaml containing restricted '${' interpolation. "
+        "Set GO2RTC_ALLOW_ARBITRARY_EXEC=true to enable arbitrary exec sources."
+    )
+    sys.exit(1)
 
 # The run script removes the old file first. Exclusive create never follows a
 # link the go2rtc user planted in sticky /dev/shm. The config contains camera
@@ -203,4 +267,4 @@ fd = os.open(
     0o640,
 )
 with os.fdopen(fd, "w") as f:
-    yaml.dump(go2rtc_config, f)
+    f.write(rendered_yaml)
