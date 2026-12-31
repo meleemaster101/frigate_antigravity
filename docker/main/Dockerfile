@@ -87,7 +87,7 @@ RUN apt-get -qq update \
     && apt-get -qq install -y wget python3 python3-distutils \
     && wget -q https://bootstrap.pypa.io/get-pip.py -O get-pip.py \
     && sed -i 's/args.append("setuptools")/args.append("setuptools==84.2.1")/' get-pip.py \
-    && python3 get-pip.py "pip" \
+    && python3 get-pip.py "pip" && rm -f get-pip.py \
     && pip3 install -r /requirements-ov.txt
 
 # Get OpenVino Model
@@ -190,7 +190,7 @@ RUN update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.11 1
 
 RUN wget -q https://bootstrap.pypa.io/get-pip.py -O get-pip.py \
     && sed -i 's/args.append("setuptools")/args.append("setuptools==84.2.1")/' get-pip.py \
-    && python3 get-pip.py "pip"
+    && python3 get-pip.py "pip" && rm -f get-pip.py
 
 COPY docker/main/requirements-dev.txt /requirements-dev.txt
 
@@ -291,7 +291,7 @@ ENV INCLUDED_FFMPEG_VERSIONS="${DEFAULT_FFMPEG_VERSION}:7.0:5.0"
 
 RUN wget -q https://bootstrap.pypa.io/get-pip.py -O get-pip.py \
     && sed -i 's/args.append("setuptools")/args.append("setuptools==84.2.1")/' get-pip.py \
-    && python3 get-pip.py "pip"
+    && python3 get-pip.py "pip" && rm -f get-pip.py
 
 RUN --mount=type=bind,from=wheels,source=/wheels,target=/deps/wheels \
     pip3 install -U /deps/wheels/*.whl

@@ -4,6 +4,7 @@ set -euxo pipefail
 
 SQLITE3_VERSION="3.55.0"
 PYSQLITE3_VERSION="0.5.3"
+PYSQLITE3_COMMIT="67014040e4eb5ab2abc0c7bdcf2dfefea13332ab"
 
 # Install libsqlite3-dev if not present (needed for some base images like NVIDIA TensorRT)
 if ! dpkg -l | grep -q libsqlite3-dev; then
@@ -37,7 +38,7 @@ if [[ ! -d "./pysqlite3" ]]; then
 fi
 
 cd pysqlite3/
-git checkout ${PYSQLITE3_VERSION}
+git checkout "${PYSQLITE3_COMMIT}"
 
 # Copy the sqlite3 source amalgamation into the pysqlite3 directory so we can
 # create a self-contained extension module.

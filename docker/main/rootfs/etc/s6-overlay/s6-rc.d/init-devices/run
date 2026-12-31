@@ -73,15 +73,15 @@ grant() {
     # nullglob only drops patterns that hold a metacharacter, so a literal
     # table entry for absent hardware arrives here verbatim. Warn only about
     # nodes that exist and could not be granted.
-    if [[ ! -e "$node" ]]; then
+    if [[ -L "$node" || ! -e "$node" ]]; then
         return 0
     fi
     local spec="u:frigate:rw,u:go2rtc:rw"
     # directories need traverse or nothing under them is reachable
     if [[ -d "$node" ]]; then
-        spec="u:frigate:rwx,u:go2rtc:rwx"
+        spec="u:frigate:rx,u:go2rtc:rx"
     fi
-    if setfacl -m "$spec" "$node" 2>/dev/null; then
+    if setfacl -P -m "$spec" "$node" 2>/dev/null; then
         granted=$((granted + 1))
 
     # an unprivileged LXC can't set ACLs on its idmapped nodes, which are often

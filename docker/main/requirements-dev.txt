@@ -1,4 +1,6 @@
 ruff == 0.17.7
+mypy == 2.5.0
 
 # types
 types-peewee == 4.0.*
+types-requests == 2.33.*

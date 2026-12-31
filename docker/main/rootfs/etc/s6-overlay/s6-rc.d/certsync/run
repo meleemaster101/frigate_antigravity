@@ -46,12 +46,16 @@ do
         continue
     fi
 
-    if [ ! -e $lefile ]
+    if [ ! -e "$lefile" ]
     then
         echo "[ERROR] TLS certificate does not exist: $lefile"
     fi
 
-    leprint=`openssl x509 -in $lefile -fingerprint -noout 2>&1 || echo 'failed'`
+    if [[ "$(id -u)" -eq 0 && "${FRIGATE_RUN_AS_ROOT:-false}" != "true" ]] && s6-setuidgid frigate test -r "$lefile"; then
+        leprint=$(s6-setuidgid frigate openssl x509 -in "$lefile" -fingerprint -noout 2>&1 || echo 'failed')
+    else
+        leprint=$(openssl x509 -in "$lefile" -fingerprint -noout 2>&1 || echo 'failed')
+    fi
 
     case "$leprint" in
         *Fingerprint*)
@@ -61,7 +65,7 @@ do
             ;;
     esac
 
-    liveprint=`openssl s_client -showcerts -connect 127.0.0.1:$listen_external_port </dev/null 2>&1 | openssl x509 -fingerprint 2>&1 | grep -i fingerprint  || echo 'failed'`
+    liveprint=$(openssl s_client -showcerts -connect "127.0.0.1:${listen_external_port}" </dev/null 2>&1 | openssl x509 -fingerprint 2>&1 | grep -i fingerprint || echo 'failed')
 
     case "$liveprint" in
         *Fingerprint*)

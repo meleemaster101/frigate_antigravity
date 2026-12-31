@@ -15,16 +15,27 @@ YOLO_MODELS=${YOLO_MODELS:-""}
 
 # This runs as root after prepare's sentinel-guarded sweep, so the dirs and
 # engines it creates below are the runtime user's to fix up, on every exit path
-function hand_off_ownership() {
+TMP_LOG=""
+function cleanup_and_hand_off() {
+    if [[ -n "${TMP_LOG}" && -f "${TMP_LOG}" ]]; then
+        rm -f "${TMP_LOG}"
+    fi
     if [[ "$(id -u)" -eq 0 && "${FRIGATE_RUN_AS_ROOT:-false}" != "true" ]]; then
         /usr/local/bin/fix-ownership "${PUID:-1000}" "${PGID:-1000}" \
             /config/model_cache "${MODEL_CACHE_DIR}"
     fi
 }
-trap hand_off_ownership EXIT
+trap cleanup_and_hand_off EXIT
 
 # Create output folder
-mkdir -p ${OUTPUT_FOLDER}
+mkdir -p "${OUTPUT_FOLDER}"
+
+RUN_PREFIX=()
+if [[ "$(id -u)" -eq 0 && "${FRIGATE_RUN_AS_ROOT:-false}" != "true" ]]; then
+    /usr/local/bin/fix-ownership "${PUID:-1000}" "${PGID:-1000}" \
+        /config/model_cache "${MODEL_CACHE_DIR}" "${OUTPUT_FOLDER}"
+    RUN_PREFIX=(s6-setuidgid frigate)
+fi
 
 FIRST_MODEL=true
 MODEL_DOWNLOAD=""
@@ -38,30 +49,30 @@ fi
 for model in ${YOLO_MODELS//,/ }
 do
     # Remove old link in case path/version changed
-    rm -f ${MODEL_CACHE_DIR}/${model}.trt
+    rm -f "${MODEL_CACHE_DIR}/${model}.trt"
 
-    if [[ ! -f ${OUTPUT_FOLDER}/${model}.trt ]]; then
-        if [[ ${FIRST_MODEL} = true ]]; then
-            MODEL_DOWNLOAD="${model%-dla}";
+    if [[ ! -f "${OUTPUT_FOLDER}/${model}.trt" ]]; then
+        if [[ "${FIRST_MODEL}" = true ]]; then
+            MODEL_DOWNLOAD="${model%-dla}"
             MODEL_CONVERT="${model}"
-            FIRST_MODEL=false;
+            FIRST_MODEL=false
         else
-            MODEL_DOWNLOAD+=",${model%-dla}";
-            MODEL_CONVERT+=",${model}";
+            MODEL_DOWNLOAD+=",${model%-dla}"
+            MODEL_CONVERT+=",${model}"
         fi
     else
-        ln -s ${OUTPUT_FOLDER}/${model}.trt ${MODEL_CACHE_DIR}/${model}.trt
+        ln -s "${OUTPUT_FOLDER}/${model}.trt" "${MODEL_CACHE_DIR}/${model}.trt"
     fi
 done
 
-if [[ -z ${MODEL_CONVERT} ]]; then
+if [[ -z "${MODEL_CONVERT}" ]]; then
     echo "No models to convert."
     exit 0
 fi
 
 # Setup ENV to select GPU for conversion
-if [ ! -z ${TRT_MODEL_PREP_DEVICE+x} ]; then
-    if [ ! -z ${CUDA_VISIBLE_DEVICES+x} ]; then
+if [ ! -z "${TRT_MODEL_PREP_DEVICE+x}" ]; then
+    if [ ! -z "${CUDA_VISIBLE_DEVICES+x}" ]; then
         PREVIOUS_CVD="$CUDA_VISIBLE_DEVICES"
         unset CUDA_VISIBLE_DEVICES
     fi
@@ -92,34 +103,44 @@ echo "Generating the following TRT Models: ${MODEL_CONVERT}"
 # Build trt engine
 cd /usr/local/src/tensorrt_demos/yolo
 
+if [[ "${#RUN_PREFIX[@]}" -gt 0 ]]; then
+    chown -R frigate:frigate /usr/local/src/tensorrt_demos/yolo
+fi
+
+TMP_LOG=$(mktemp)
+if [[ "${#RUN_PREFIX[@]}" -gt 0 ]]; then
+    chown frigate:frigate "${TMP_LOG}"
+fi
+
 echo "Downloading yolo weights"
-./download_yolo.sh $MODEL_DOWNLOAD 2> /dev/null
+"${RUN_PREFIX[@]}" ./download_yolo.sh "${MODEL_DOWNLOAD}" 2> /dev/null
 
 for model in ${MODEL_CONVERT//,/ }
 do
-    python3 yolo_to_onnx.py -m ${model%-dla} > /dev/null
+    base_model="${model%-dla}"
+    "${RUN_PREFIX[@]}" python3 yolo_to_onnx.py -m "${base_model}" > /dev/null
 
     echo -e "\nGenerating ${model}.trt. This may take a few minutes.\n"; start=$(date +%s)
-    if [[ $model == *-dla ]]; then
-        cmd="python3 onnx_to_tensorrt.py -m ${model%-dla} --dla_core 0"
+    if [[ "$model" == *-dla ]]; then
+        cmd=(python3 onnx_to_tensorrt.py -m "${base_model}" --dla_core 0)
     else
-        cmd="python3 onnx_to_tensorrt.py -m ${model}"
+        cmd=(python3 onnx_to_tensorrt.py -m "${base_model}")
     fi
-    $cmd > /tmp/onnx_to_tensorrt.log || { cat /tmp/onnx_to_tensorrt.log && continue; }
+    "${RUN_PREFIX[@]}" "${cmd[@]}" > "${TMP_LOG}" || { cat "${TMP_LOG}" && continue; }
 
-    mv ${model%-dla}.trt ${OUTPUT_FOLDER}/${model}.trt;
-    ln -s ${OUTPUT_FOLDER}/${model}.trt ${MODEL_CACHE_DIR}/${model}.trt
+    mv "${base_model}.trt" "${OUTPUT_FOLDER}/${model}.trt"
+    ln -s "${OUTPUT_FOLDER}/${model}.trt" "${MODEL_CACHE_DIR}/${model}.trt"
     echo "Generated ${model}.trt in $(($(date +%s)-start)) seconds"
 done
 
 # Restore ENV after conversion
-if [ ! -z ${TRT_MODEL_PREP_DEVICE+x} ]; then
+if [ ! -z "${TRT_MODEL_PREP_DEVICE+x}" ]; then
     unset CUDA_VISIBLE_DEVICES
-    if [ ! -z ${PREVIOUS_CVD+x} ]; then
+    if [ ! -z "${PREVIOUS_CVD+x}" ]; then
         export CUDA_VISIBLE_DEVICES="$PREVIOUS_CVD"
     fi
 fi
 
 # Print which models exist in output folder
 echo "Available tensorrt models:"
-cd ${OUTPUT_FOLDER} && ls *.trt;
+cd "${OUTPUT_FOLDER}" && ls ./*.trt

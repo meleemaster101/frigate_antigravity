@@ -4,8 +4,12 @@ set -euxo pipefail
 
 SCRIPT_DIR="/usr/local/src/tensorrt_demos"
 
-# Clone tensorrt_demos repo
-git clone --depth 1 https://github.com/NateMeyer/tensorrt_demos.git -b conditional_download
+# Clone tensorrt_demos repo at pinned commit (branch: conditional_download)
+TENSORRT_DEMOS_COMMIT="f2f8832cc3c443739d7cdfb38165f55f2ecbe5ab"
+git init tensorrt_demos
+git -C tensorrt_demos remote add origin https://github.com/NateMeyer/tensorrt_demos.git
+git -C tensorrt_demos fetch --depth 1 origin "${TENSORRT_DEMOS_COMMIT}"
+git -C tensorrt_demos checkout FETCH_HEAD
 
 # Build libyolo
 if [ ! -e /usr/local/cuda ]; then

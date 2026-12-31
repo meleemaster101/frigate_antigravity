@@ -47,10 +47,11 @@ make install
 cd ../../
 
 # Install nv-codec-headers to enable ffnvcodec filters (scale_cuda)
-wget -q https://github.com/FFmpeg/nv-codec-headers/archive/refs/heads/master.zip
-unzip master.zip && rm master.zip && cd nv-codec-headers-master
+NV_CODEC_HEADERS_COMMIT="f2053071ea93137255b6dcf42e9b4c9e0965a44e"
+wget -q "https://github.com/FFmpeg/nv-codec-headers/archive/${NV_CODEC_HEADERS_COMMIT}.zip" -O nv-codec-headers.zip
+unzip nv-codec-headers.zip && rm nv-codec-headers.zip && cd "nv-codec-headers-${NV_CODEC_HEADERS_COMMIT}"
 make PREFIX=$INSTALL_PREFIX install
-cd ../ && rm -rf nv-codec-headers-master
+cd ../ && rm -rf "nv-codec-headers-${NV_CODEC_HEADERS_COMMIT}"
 
 # Build ffmpeg with nvmpi patch
 wget -q https://ffmpeg.org/releases/ffmpeg-6.0.tar.xz
