@@ -1584,6 +1584,82 @@ class TestSecurityHardeningHttp(BaseTestHttp):
         self.assertEqual(r_sensitive.status_code, 200)
         self.assertIsNone(captured_cfgs[1].api_key)
 
+    def test_wave7_patch_review_fixes(self):
+        from frigate.api.camera import _is_valid_host
+        from frigate.config import GenAIConfig, GenAIProviderEnum
+        from frigate.const import REDACTED_CREDENTIAL_SENTINEL
+
+        # 1. _is_valid_host rejects loopback, link-local, unspecified, and localhost
+        for bad_host in ("localhost", "127.0.0.1", "169.254.169.254", "0.0.0.0"):
+            self.assertFalse(_is_valid_host(bad_host), bad_host)
+        for good_host in ("192.168.1.50", "camera.local"):
+            self.assertTrue(_is_valid_host(good_host), good_host)
+
+        # 2. genai_probe preserves matched saved default_headers when reusing api_key
+        app = self.create_app()
+        saved_headers = {"X-Tenant": "home"}
+        app.frigate_config.genai = {
+            "main": GenAIConfig(
+                provider=GenAIProviderEnum.openai,
+                api_key="sk-saved-secret",
+                base_url="https://api.example/v1",
+                model="gpt-4o",
+                provider_options={"default_headers": saved_headers},
+                roles=[],
+            )
+        }
+        captured_cfgs = []
+
+        class _FakeProvider:
+            def __init__(self, cfg, timeout=None, validate_model=False):
+                captured_cfgs.append(cfg)
+
+            def list_models(self):
+                return ["m1"]
+
+        with (
+            AuthTestClient(app) as client,
+            patch("frigate.api.app.load_providers"),
+            patch.dict(
+                "frigate.api.app.PROVIDERS",
+                {GenAIProviderEnum.openai: _FakeProvider},
+                clear=False,
+            ),
+        ):
+            r_match = client.post(
+                "/genai/probe",
+                json={
+                    "name": "main",
+                    "provider": "openai",
+                    "api_key": REDACTED_CREDENTIAL_SENTINEL,
+                    "base_url": "https://api.example/v1",
+                    "provider_options": {"default_headers": saved_headers},
+                },
+                headers={"remote-user": "admin", "remote-role": "admin"},
+            )
+            self.assertEqual(r_match.status_code, 200)
+            self.assertEqual(captured_cfgs[0].api_key, "sk-saved-secret")
+            self.assertEqual(
+                captured_cfgs[0].provider_options.get("default_headers"),
+                saved_headers,
+            )
+
+            # 3. preview_thumbnail rejects missing '-' and traversal filenames
+            r_no_dash = client.get(
+                "/preview/preview_front.webp/thumbnail.jpg",
+                headers={"remote-user": "admin", "remote-role": "admin"},
+            )
+            self.assertEqual(r_no_dash.status_code, 400)
+            for bad_name in (
+                "..%2Fpreview_front_door-1.webp",
+                "preview_front_door-1..webp",
+            ):
+                r_bad = client.get(
+                    f"/preview/{bad_name}/thumbnail.jpg",
+                    headers={"remote-user": "admin", "remote-role": "admin"},
+                )
+                self.assertIn(r_bad.status_code, (400, 404), bad_name)
+
 
 if __name__ == "__main__":
     unittest.main()

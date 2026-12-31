@@ -954,6 +954,8 @@ paths:
           required: false
           schema:
             type: integer
+            maximum: 65535
+            minimum: 1
             default: 80
             title: Port
         - name: username
@@ -8638,6 +8640,7 @@ components:
           items:
             type: string
           type: array
+          maxItems: 500
           title: Ids
           description: List of image filenames to delete from the face folder
       type: object
@@ -8877,6 +8880,7 @@ components:
           items:
             type: string
           type: array
+          maxItems: 1000
           title: The event IDs to delete
       type: object
       required:

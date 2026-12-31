@@ -412,7 +412,7 @@ export default function LivePlayer({
       onClick={onClick}
       onAuxClick={(e) => {
         if (e.button === 1) {
-          window.open(`${baseUrl}#${cameraConfig.name}`, "_blank")?.focus();
+          window.open(`${baseUrl}#${cameraConfig.name}`, "_blank", "noopener,noreferrer")?.focus();
         }
       }}
     >

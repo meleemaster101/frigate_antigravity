@@ -5,6 +5,7 @@ import json
 import logging
 from collections.abc import AsyncGenerator
 from typing import Any, cast
+from urllib.parse import quote
 
 import httpx
 import numpy as np
@@ -104,10 +105,12 @@ class LlamaCppClient(GenAIClient):
 
     def _get(self, url: str, **kwargs: Any) -> requests.Response:
         """GET with the configured auth headers injected."""
+        kwargs.setdefault("allow_redirects", False)
         return requests.get(url, headers=self._auth_headers(), **kwargs)
 
     def _post(self, url: str, **kwargs: Any) -> requests.Response:
         """POST with the configured auth headers injected."""
+        kwargs.setdefault("allow_redirects", False)
         return requests.post(url, headers=self._auth_headers(), **kwargs)
 
     def _server_url(self) -> str | None:
@@ -132,8 +135,9 @@ class LlamaCppClient(GenAIClient):
             response.raise_for_status()
             return cast(dict[str, Any], response.json())
         except Exception:
+            encoded_model = quote(model, safe="")
             response = self._get(
-                f"{base_url}/upstream/{model}/props",
+                f"{base_url}/upstream/{encoded_model}/props",
                 timeout=10,
             )
             response.raise_for_status()

@@ -49,6 +49,8 @@ class AzureOpenAIClient(OpenAIClient):
     def _client_options(self) -> dict[str, Any]:
         """Build the Azure client options from the configured base_url."""
         parsed_url = urlparse(self.genai_config.base_url or "")
+        if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+            raise ValueError("Azure OpenAI base_url must be a valid http(s) URL.")
         query_params = parse_qs(parsed_url.query)
         api_version = query_params.get("api-version", [None])[0]
 

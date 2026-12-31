@@ -1,6 +1,7 @@
 """Camera apis."""
 
 import asyncio
+import ipaddress
 import json
 import logging
 import re
@@ -127,16 +128,38 @@ def _is_safe_onvif_stream_uri(uri: Any, expected_host: str) -> bool:
     )
 
 
+_MAX_REOLINK_RESPONSE_BYTES = 256 * 1024
+
+
 def _is_valid_host(host: str) -> bool:
     """
     Validate that the host is a bare hostname or IP with an optional port.
-    Allows private IPs since cameras are typically on local networks.
+    Allows RFC1918 LAN IPs since cameras are typically on local networks,
+    while rejecting loopback, unspecified, and link-local/cloud-metadata targets.
     The whole value must be a host[:port] authority so it can't add a path,
     query, fragment or userinfo when interpolated into a URL.
     """
     match = re.fullmatch(r"([a-zA-Z0-9.-]+)(?::([0-9]{1,5}))?", host)
     if not match:
         return False
+
+    hostname = match.group(1).rstrip(".").lower()
+    if not hostname or hostname == "localhost" or hostname.endswith(".localhost"):
+        return False
+
+    try:
+        addr = ipaddress.ip_address(hostname)
+    except ValueError:
+        addr = None
+
+    if addr is not None:
+        if (
+            addr.is_loopback
+            or addr.is_link_local
+            or addr.is_unspecified
+            or addr.is_multicast
+        ):
+            return False
 
     port = match.group(2)
     return port is None or 1 <= int(port) <= 65535
@@ -698,19 +721,38 @@ def reolink_detect(host: str = "", username: str = "", password: str = ""):
         encoded_password = quote_plus(password)
         api_url = f"http://{host}/api.cgi?cmd=GetEnc&user={encoded_user}&password={encoded_password}"
 
-        response = requests.get(api_url, timeout=5, allow_redirects=False)
+        response = requests.get(api_url, timeout=5, allow_redirects=False, stream=True)
+        try:
+            if not response.ok or response.is_redirect:
+                return JSONResponse(
+                    content={
+                        "success": False,
+                        "protocol": None,
+                        "message": f"Failed to connect to camera API: HTTP {response.status_code}",
+                    },
+                    status_code=200,
+                )
 
-        if not response.ok or response.is_redirect:
-            return JSONResponse(
-                content={
-                    "success": False,
-                    "protocol": None,
-                    "message": f"Failed to connect to camera API: HTTP {response.status_code}",
-                },
-                status_code=200,
-            )
-
-        data = response.json()
+            chunks: list[bytes] = []
+            total_bytes = 0
+            for chunk in response.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                total_bytes += len(chunk)
+                if total_bytes > _MAX_REOLINK_RESPONSE_BYTES:
+                    return JSONResponse(
+                        content={
+                            "success": False,
+                            "protocol": None,
+                            "message": "Camera API response exceeded maximum allowed size",
+                        },
+                        status_code=200,
+                    )
+                chunks.append(chunk)
+            data = json.loads(b"".join(chunks).decode("utf-8"))
+        finally:
+            if getattr(response, "raw", None) is not None:
+                response.close()
         enc_data = data[0] if isinstance(data, list) and len(data) > 0 else data
 
         stream_info = None
@@ -928,7 +970,7 @@ async def onvif_probe_post(request: Request, body: OnvifProbeBody):
 async def onvif_probe(
     request: Request,
     host: str = Query(None),
-    port: int = Query(80),
+    port: int = Query(80, ge=1, le=65535),
     username: str = Query(""),
     password: str = Query(""),
     test: bool = Query(False),

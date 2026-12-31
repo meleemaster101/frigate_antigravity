@@ -11,7 +11,8 @@ class AudioTranscriptionBody(BaseModel):
 
 class DeleteFaceImagesBody(BaseModel):
     ids: list[str] = Field(
-        description="List of image filenames to delete from the face folder"
+        description="List of image filenames to delete from the face folder",
+        max_length=500,
     )
 
 

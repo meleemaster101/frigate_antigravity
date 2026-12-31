@@ -601,24 +601,47 @@ def delete_reviews(body: ReviewModifyMultipleBody):
             .dicts()
             .iterator()
         )
-        recording_ids: list[str] = []
-
+        ranges_by_camera: dict[str, list[tuple[float, float]]] = {}
         for review in reviews:
-            start_time = review["start_time"]
-            end_time = review["end_time"]
-            camera_name = review["camera"]
-            recordings = (
-                Recordings.select(Recordings.id, Recordings.path)
-                .where(recording_overlap(start_time, end_time))
-                .where(Recordings.camera == camera_name)
-                .dicts()
-                .iterator()
+            if review["start_time"] is None or review["end_time"] is None:
+                continue
+            ranges_by_camera.setdefault(review["camera"], []).append(
+                (review["start_time"], review["end_time"])
             )
 
-            for recording in recordings:
-                Path(recording["path"]).unlink(missing_ok=True)
-                recording_ids.append(recording["id"])
+        recording_ids_set: set[str] = set()
+        for camera_name, intervals in ranges_by_camera.items():
+            intervals.sort()
+            merged: list[tuple[float, float]] = []
+            for start_time, end_time in intervals:
+                if merged and start_time <= merged[-1][1]:
+                    merged[-1] = (merged[-1][0], max(merged[-1][1], end_time))
+                else:
+                    merged.append((start_time, end_time))
 
+            for seg_start, seg_end in merged:
+                recordings = (
+                    Recordings.select(Recordings.id, Recordings.path)
+                    .where(recording_overlap(seg_start, seg_end))
+                    .where(Recordings.camera == camera_name)
+                    .dicts()
+                    .iterator()
+                )
+
+                for recording in recordings:
+                    if recording["id"] in recording_ids_set:
+                        continue
+                    try:
+                        Path(recording["path"]).unlink(missing_ok=True)
+                    except OSError as e:
+                        logger.error(
+                            "Failed to delete recording file %s: %s",
+                            recording["path"],
+                            e,
+                        )
+                    recording_ids_set.add(recording["id"])
+
+        recording_ids = list(recording_ids_set)
         for j in range(0, len(recording_ids), batch_size):
             Recordings.delete().where(
                 Recordings.id << recording_ids[j : j + batch_size]

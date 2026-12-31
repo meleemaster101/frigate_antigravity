@@ -207,7 +207,7 @@ export default function PreviewThumbnailPlayer({
       onClick={handleOnClick}
       onAuxClick={(e) => {
         if (e.button === 1) {
-          window.open(`${baseUrl}review?id=${review.id}`, "_blank")?.focus();
+          window.open(`${baseUrl}review?id=${review.id}`, "_blank", "noopener,noreferrer")?.focus();
         }
       }}
       {...swipeHandlers}

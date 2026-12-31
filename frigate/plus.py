@@ -364,7 +364,9 @@ class PlusApi:
         files = {"file": get_jpg_bytes(image, 1920, 85)}
         data = presigned_urls["original"]["fields"]
         data["content-type"] = "image/jpeg"
-        r = requests.post(presigned_urls["original"]["url"], files=files, data=data)
+        r = requests.post(
+            presigned_urls["original"]["url"], files=files, data=data, timeout=30
+        )
         if not r.ok:
             logger.error(f"Failed to upload original: {r.status_code} {r.text}")
             raise Exception(r.text)
@@ -373,7 +375,9 @@ class PlusApi:
         files = {"file": get_jpg_bytes(image, 200, 70)}
         data = presigned_urls["thumbnail"]["fields"]
         data["content-type"] = "image/jpeg"
-        r = requests.post(presigned_urls["thumbnail"]["url"], files=files, data=data)
+        r = requests.post(
+            presigned_urls["thumbnail"]["url"], files=files, data=data, timeout=30
+        )
         if not r.ok:
             logger.error(f"Failed to upload thumbnail: {r.status_code} {r.text}")
             raise Exception(r.text)

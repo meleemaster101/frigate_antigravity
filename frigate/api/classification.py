@@ -52,6 +52,18 @@ router = APIRouter(tags=[Tags.classification])
 # concurrent collections for one model share its temp and train directories
 example_collection_lock = asyncio.Lock()
 
+# Cap face image upload reads to prevent memory exhaustion on direct API calls
+_MAX_FACE_UPLOAD_BYTES = 10 * 1024 * 1024
+
+
+def _read_bounded_upload(
+    file: UploadFile, max_bytes: int = _MAX_FACE_UPLOAD_BYTES
+) -> bytes | None:
+    data = file.file.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        return None
+    return data
+
 
 def invalid_name_response(value: str) -> JSONResponse:
     """Response for a name that cannot be used as a path component."""
@@ -313,8 +325,18 @@ def register_face(request: Request, name: str, file: UploadFile):
     if sanitize_path_component(name) is None:
         return invalid_name_response(name)
 
+    image_bytes = _read_bounded_upload(file)
+    if image_bytes is None:
+        return JSONResponse(
+            status_code=413,
+            content={
+                "success": False,
+                "message": "Uploaded image exceeds maximum allowed size.",
+            },
+        )
+
     context: EmbeddingsContext = request.app.embeddings
-    result = None if context is None else context.register_face(name, file.file.read())
+    result = None if context is None else context.register_face(name, image_bytes)
 
     if not isinstance(result, dict):
         return JSONResponse(
@@ -346,8 +368,18 @@ def recognize_face(request: Request, file: UploadFile):
             content={"message": "Face recognition is not enabled.", "success": False},
         )
 
+    image_bytes = _read_bounded_upload(file)
+    if image_bytes is None:
+        return JSONResponse(
+            status_code=413,
+            content={
+                "success": False,
+                "message": "Uploaded image exceeds maximum allowed size.",
+            },
+        )
+
     context: EmbeddingsContext = request.app.embeddings
-    result = context.recognize_face(file.file.read())
+    result = None if context is None else context.recognize_face(image_bytes)
 
     if not isinstance(result, dict):
         return JSONResponse(

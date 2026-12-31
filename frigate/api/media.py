@@ -69,6 +69,7 @@ from frigate.util.image import (
     read_image,
 )
 from frigate.util.object import create_empty_regions_grid
+from frigate.util.path import safe_join
 from frigate.util.recording_coverage import (
     build_spans,
     null_audio_glitches,
@@ -2163,24 +2164,37 @@ async def preview_thumbnail(request: Request, file_name: str):
             status_code=403,
         )
 
-    # Extract camera name from preview filename (format: preview_{camera}-{timestamp}.ext)
-    if not file_name.startswith("preview_"):
+    safe_file_name_current = sanitize_filename(file_name)
+    # Extract camera name from the validated preview filename (format: preview_{camera}-{timestamp}.ext)
+    if (
+        not safe_file_name_current
+        or safe_file_name_current != file_name
+        or not safe_file_name_current.startswith("preview_")
+    ):
         return JSONResponse(
             content={"success": False, "message": "Invalid preview filename"},
             status_code=400,
         )
     # Use rsplit to handle camera names containing dashes (e.g. front-door)
-    name_part = file_name[len("preview_") :].rsplit(".", 1)[0]  # strip extension
+    name_part = safe_file_name_current[len("preview_") :].rsplit(".", 1)[0]
+    if "-" not in name_part:
+        return JSONResponse(
+            content={"success": False, "message": "Invalid preview filename"},
+            status_code=400,
+        )
     camera_name = name_part.rsplit("-", 1)[0]  # split off timestamp
     await require_camera_access(camera_name, request=request)
 
-    safe_file_name_current = sanitize_filename(file_name)
     preview_dir = os.path.join(CACHE_DIR, "preview_frames")
+    preview_path = safe_join(preview_dir, safe_file_name_current)
+    if preview_path is None:
+        return JSONResponse(
+            content={"success": False, "message": "Invalid preview filename"},
+            status_code=400,
+        )
 
     try:
-        async with aiofiles.open(
-            os.path.join(preview_dir, safe_file_name_current), "rb"
-        ) as image_file:
+        async with aiofiles.open(preview_path, "rb") as image_file:
             jpg_bytes = await image_file.read()
     except FileNotFoundError:
         return JSONResponse(

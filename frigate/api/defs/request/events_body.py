@@ -45,7 +45,7 @@ class EventsEndBody(BaseModel):
 
 
 class EventsDeleteBody(BaseModel):
-    event_ids: list[str] = Field(title="The event IDs to delete")
+    event_ids: list[str] = Field(title="The event IDs to delete", max_length=1000)
 
 
 class SubmitPlusBody(BaseModel):

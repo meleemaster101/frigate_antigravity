@@ -1708,15 +1708,60 @@ async def delete_events(request: Request, body: EventsDeleteBody):
             status_code=404,
         )
 
-    deleted_events = []
-    not_found_events = []
+    unique_ids = list(dict.fromkeys(body.event_ids))
+    batch_size = 500
+    context: EmbeddingsContext | None = request.app.embeddings
 
-    for event_id in body.event_ids:
-        result = await delete_single_event(event_id, request)
-        if result["success"]:
-            deleted_events.append(event_id)
-        else:
-            not_found_events.append(event_id)
+    found_by_id: dict[str, Event] = {}
+    for i in range(0, len(unique_ids), batch_size):
+        batch_ids = unique_ids[i : i + batch_size]
+        events = await asyncio.to_thread(
+            lambda ids=batch_ids: list(
+                Event.select(Event.id, Event.camera, Event.has_snapshot).where(
+                    Event.id << ids
+                )
+            )
+        )
+        for event in events:
+            found_by_id[event.id] = event
+
+    for camera_name in {event.camera for event in found_by_id.values()}:
+        await require_camera_access(camera_name, request=request)
+
+    found_ids = [eid for eid in unique_ids if eid in found_by_id]
+    not_found_events = [eid for eid in unique_ids if eid not in found_by_id]
+    deleted_events: list[str] = []
+
+    for i in range(0, len(found_ids), batch_size):
+        batch_ids = found_ids[i : i + batch_size]
+        batch_events = [found_by_id[eid] for eid in batch_ids]
+
+        def _delete_batch_sync(batch_events=batch_events, ids=batch_ids) -> None:
+            for event in batch_events:
+                if event.has_snapshot:
+                    media_name = f"{event.camera}-{event.id}"
+                    for suffix in (".jpg", "-clean.png", "-clean.webp"):
+                        snapshot_path = Path(
+                            f"{os.path.join(CLIPS_DIR, media_name)}{suffix}"
+                        )
+                        try:
+                            snapshot_path.unlink(missing_ok=True)
+                        except OSError as e:
+                            logger.error(
+                                "Failed to delete snapshot for event %s: %s",
+                                event.id,
+                                e,
+                            )
+
+            Event.delete().where(Event.id << ids).execute()
+            Timeline.delete().where(Timeline.source_id << ids).execute()
+
+            if context is not None:
+                context.db.delete_embeddings_thumbnail(event_ids=ids)
+                context.db.delete_embeddings_description(event_ids=ids)
+
+        await asyncio.to_thread(_delete_batch_sync)
+        deleted_events.extend(batch_ids)
 
     response = {
         "success": True,
