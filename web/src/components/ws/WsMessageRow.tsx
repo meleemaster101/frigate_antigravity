@@ -1,4 +1,4 @@
-import { memo, useCallback, useState } from "react";
+import { memo, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { WsFeedMessage } from "@/api/ws";
 import { cn } from "@/lib/utils";
 import { ChevronRight } from "lucide-react";
@@ -217,11 +217,11 @@ function shouldShowSummary(topic: string): boolean {
   return topic !== "reviews";
 }
 
-function escapeHtml(s: string): string {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
+const MAX_HIGHLIGHT_JSON_LENGTH = 50000;
+const JSON_TOKEN_REGEX =
+  /("(?:[^"\\]|\\.)*")\s*:|("(?:[^"\\]|\\.)*")|(true|false|null)|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g;
 
-function highlightJson(value: unknown): string {
+function renderHighlightedJson(value: unknown): ReactNode {
   // Try to auto-parse JSON strings
   if (typeof value === "string") {
     try {
@@ -235,31 +235,70 @@ function highlightJson(value: unknown): string {
   }
 
   const raw = JSON.stringify(value, null, 2) ?? String(value);
+  if (raw.length > MAX_HIGHLIGHT_JSON_LENGTH) {
+    return raw;
+  }
 
-  // Single regex pass to colorize JSON tokens
-  return raw.replace(
-    /("(?:[^"\\]|\\.)*")\s*:|("(?:[^"\\]|\\.)*")|(true|false|null)|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g,
-    (match, key: string, str: string, keyword: string, num: string) => {
-      if (key) {
-        return `<span class="text-indigo-400">${escapeHtml(key)}</span>:`;
-      }
-      if (str) {
-        const content = escapeHtml(str);
-        return `<span class="text-green-500">${content}</span>`;
-      }
-      if (keyword) {
-        return `<span class="text-orange-500">${keyword}</span>`;
-      }
-      if (num) {
-        return `<span class="text-cyan-500">${num}</span>`;
-      }
-      return match;
-    },
-  );
+  const nodes: ReactNode[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let tokenIdx = 0;
+  JSON_TOKEN_REGEX.lastIndex = 0;
+
+  while ((match = JSON_TOKEN_REGEX.exec(raw)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(raw.slice(lastIndex, match.index));
+    }
+    const [full, key, str, keyword, num] = match;
+    if (key) {
+      nodes.push(
+        <span key={tokenIdx++} className="text-indigo-400">
+          {key}
+        </span>,
+      );
+      nodes.push(":");
+    } else if (str) {
+      nodes.push(
+        <span key={tokenIdx++} className="text-green-500">
+          {str}
+        </span>,
+      );
+    } else if (keyword) {
+      nodes.push(
+        <span key={tokenIdx++} className="text-orange-500">
+          {keyword}
+        </span>,
+      );
+    } else if (num) {
+      nodes.push(
+        <span key={tokenIdx++} className="text-cyan-500">
+          {num}
+        </span>,
+      );
+    } else {
+      nodes.push(full);
+    }
+    lastIndex = match.index + full.length;
+  }
+
+  if (lastIndex < raw.length) {
+    nodes.push(raw.slice(lastIndex));
+  }
+  return nodes;
 }
 
 function CopyJsonButton({ payload }: { payload: unknown }) {
   const [copied, setCopied] = useState(false);
+  const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timeoutRef.current !== null) {
+        clearTimeout(timeoutRef.current);
+        timeoutRef.current = null;
+      }
+    };
+  }, []);
 
   const handleCopy = useCallback(
     (e: React.MouseEvent) => {
@@ -268,10 +307,21 @@ function CopyJsonButton({ payload }: { payload: unknown }) {
         typeof payload === "string"
           ? payload
           : JSON.stringify(payload, null, 2);
-      navigator.clipboard.writeText(text).then(() => {
-        setCopied(true);
-        setTimeout(() => setCopied(false), 2000);
-      });
+      navigator.clipboard
+        ?.writeText(text)
+        .then(() => {
+          setCopied(true);
+          if (timeoutRef.current !== null) {
+            clearTimeout(timeoutRef.current);
+          }
+          timeoutRef.current = setTimeout(() => {
+            timeoutRef.current = null;
+            setCopied(false);
+          }, 2000);
+        })
+        .catch(() => {
+          // Ignore clipboard write errors in restricted contexts
+        });
     },
     [payload],
   );
@@ -420,10 +470,9 @@ const WsMessageRow = memo(function WsMessageRow({
             </span>
             <CopyJsonButton payload={parsedPayload} />
           </div>
-          <pre
-            className="scrollbar-container max-h-[60vh] overflow-auto rounded bg-background p-2 font-mono text-[11px] leading-relaxed"
-            dangerouslySetInnerHTML={{ __html: highlightJson(parsedPayload) }}
-          />
+          <pre className="scrollbar-container max-h-[60vh] overflow-auto rounded bg-background p-2 font-mono text-[11px] leading-relaxed">
+            {renderHighlightedJson(parsedPayload)}
+          </pre>
         </div>
       )}
     </div>

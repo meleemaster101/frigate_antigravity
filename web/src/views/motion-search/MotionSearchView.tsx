@@ -1,3 +1,4 @@
+import { baseUrl } from "@/api/baseUrl";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import useSWR from "swr";
@@ -649,16 +650,22 @@ export default function MotionSearchView({
         return;
       }
 
-      const url = `${window.location.origin}/api/${cameraToCancel}/search/motion/${jobIdToCancel}/cancel`;
+      const url = `${baseUrl}api/${encodeURIComponent(cameraToCancel)}/search/motion/${encodeURIComponent(jobIdToCancel)}/cancel`;
 
-      const xhr = new XMLHttpRequest();
       try {
-        xhr.open("POST", url, false);
-        xhr.setRequestHeader("Content-Type", "application/json");
-        xhr.setRequestHeader("X-CSRF-TOKEN", "1");
-        xhr.setRequestHeader("X-CACHE-BYPASS", "1");
-        xhr.withCredentials = true;
-        xhr.send("{}");
+        void fetch(url, {
+          method: "POST",
+          keepalive: true,
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CSRF-TOKEN": "1",
+            "X-CACHE-BYPASS": "1",
+          },
+          body: "{}",
+        }).catch(() => {
+          // Best effort cancellation during unload.
+        });
       } catch {
         // Best effort cancellation during unload.
       }

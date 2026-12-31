@@ -62,10 +62,9 @@ export default function ProtectedRoute({
     );
   }
 
-  // If role is null (shouldn’t happen if isAuthenticated, but type safety), fallback
-  // though isAuthenticated should catch this
+  // Fail closed if role is unexpectedly null in authenticated mode
   if (auth.user.role === null) {
-    return <Outlet />;
+    return <Navigate to="/unauthorized" replace />;
   }
 
   if (!requiredRoles.includes(auth.user.role)) {

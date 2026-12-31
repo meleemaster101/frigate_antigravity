@@ -91,12 +91,13 @@ function MSEPlayer({
     [key: string]: (msg: { value: string; type: string }) => void;
   }>({});
   const msRef = useRef<MediaSource | null>(null);
+  const objectUrlRef = useRef<string | null>(null);
   const mseCodecRef = useRef<string | null>(null);
   const mseTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mseResponseReceivedRef = useRef<boolean>(false);
 
   const wsURL = useMemo(() => {
-    return `${baseUrl.replace(/^http/, "ws")}live/mse/api/ws?src=${camera}`;
+    return `${baseUrl.replace(/^http/, "ws")}live/mse/api/ws?src=${encodeURIComponent(camera)}`;
   }, [camera]);
 
   // socket handlers are bound once per connection, so they reach the
@@ -204,6 +205,11 @@ function MSEPlayer({
       reconnectTIDRef.current = null;
     }
 
+    if (objectUrlRef.current !== null) {
+      URL.revokeObjectURL(objectUrlRef.current);
+      objectUrlRef.current = null;
+    }
+
     setIsPlaying(false);
 
     if (wsRef.current) {
@@ -260,7 +266,12 @@ function MSEPlayer({
 
     wsRef.current?.addEventListener("message", (ev) => {
       if (typeof ev.data === "string") {
-        const msg = JSON.parse(ev.data);
+        let msg: { value: string; type: string };
+        try {
+          msg = JSON.parse(ev.data);
+        } catch {
+          return;
+        }
         for (const mode in onmessageRef.current) {
           onmessageRef.current[mode](msg);
         }
@@ -419,7 +430,10 @@ function MSEPlayer({
       msRef.current?.addEventListener(
         "sourceopen",
         () => {
-          URL.revokeObjectURL(videoRef.current?.src || "");
+          if (objectUrlRef.current !== null) {
+            URL.revokeObjectURL(objectUrlRef.current);
+            objectUrlRef.current = null;
+          }
           sendWithTimeout(
             {
               type: "mse",
@@ -442,7 +456,12 @@ function MSEPlayer({
         { once: true },
       );
       if (videoRef.current && msRef.current) {
-        videoRef.current.src = URL.createObjectURL(msRef.current);
+        if (objectUrlRef.current !== null) {
+          URL.revokeObjectURL(objectUrlRef.current);
+        }
+        const url = URL.createObjectURL(msRef.current);
+        objectUrlRef.current = url;
+        videoRef.current.src = url;
         videoRef.current.srcObject = null;
       }
     }

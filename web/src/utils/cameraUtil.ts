@@ -77,24 +77,46 @@ export async function detectReolinkCamera(
  * Mask credentials in RTSP URIs for display
  */
 export function maskUri(uri: string): string {
+  const SENSITIVE_PARAMS = new Set([
+    "password",
+    "pass",
+    "pwd",
+    "token",
+    "auth",
+    "key",
+    "api_key",
+    "apikey",
+    "secret",
+  ]);
   try {
-    // Handle RTSP URLs with user:pass@host format
-    // Use greedy match for password to handle passwords with @
-    const rtspMatch = uri.match(/rtsp:\/\/([^:]+):(.+)@(.+)/);
-    if (rtspMatch) {
-      return `rtsp://${rtspMatch[1]}:${"*".repeat(4)}@${rtspMatch[3]}`;
-    }
+    // Handle scheme://user:pass@host URIs (greedy password supports '@' in password)
+    const userInfoMatch = uri.match(
+      /^((?:rtsps?|https?|rtmps?):\/\/)([^:/?#@]+):(.+)@([^/?#]+.*)$/i,
+    );
+    let masked = userInfoMatch
+      ? `${userInfoMatch[1]}${userInfoMatch[2]}:${"*".repeat(4)}@${userInfoMatch[4]}`
+      : uri;
 
-    // Handle HTTP/HTTPS URLs with password query parameter
-    const urlObj = new URL(uri);
-    if (urlObj.searchParams.has("password")) {
-      urlObj.searchParams.set("password", "*".repeat(4));
-      return urlObj.toString();
+    // Mask URL password and sensitive query parameters case-insensitively
+    const urlObj = new URL(masked);
+    let changed = false;
+    if (urlObj.password) {
+      urlObj.password = "*".repeat(4);
+      changed = true;
     }
+    for (const key of Array.from(new Set(urlObj.searchParams.keys()))) {
+      if (SENSITIVE_PARAMS.has(key.toLowerCase())) {
+        urlObj.searchParams.set(key, "*".repeat(4));
+        changed = true;
+      }
+    }
+    if (changed) {
+      masked = urlObj.toString();
+    }
+    return masked;
   } catch {
-    // ignore
+    return uri;
   }
-  return uri;
 }
 
 /**

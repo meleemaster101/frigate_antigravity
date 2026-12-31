@@ -1,3 +1,4 @@
+import { baseUrl } from "@/api/baseUrl";
 import {
   useAudioLiveTranscription,
   useAudioState,
@@ -1143,23 +1144,28 @@ function FrigateCameraFeatures({
   }, [activeToastId, t]);
 
   const endEventViaBeacon = useCallback(() => {
-    if (!recordingEventIdRef.current) return;
+    const eventId = recordingEventIdRef.current;
+    if (!eventId) return;
 
-    const url = `${window.location.origin}/api/events/${recordingEventIdRef.current}/end`;
+    const url = `${baseUrl}api/events/${encodeURIComponent(eventId)}/end`;
     const payload = JSON.stringify({
       end_time: Math.ceil(Date.now() / 1000),
     });
 
-    // this needs to be a synchronous XMLHttpRequest to guarantee the PUT
-    // reaches the server before the browser kills the page
-    const xhr = new XMLHttpRequest();
     try {
-      xhr.open("PUT", url, false);
-      xhr.setRequestHeader("Content-Type", "application/json");
-      xhr.setRequestHeader("X-CSRF-TOKEN", "1");
-      xhr.setRequestHeader("X-CACHE-BYPASS", "1");
-      xhr.withCredentials = true;
-      xhr.send(payload);
+      void fetch(url, {
+        method: "PUT",
+        keepalive: true,
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-TOKEN": "1",
+          "X-CACHE-BYPASS": "1",
+        },
+        body: payload,
+      }).catch(() => {
+        // Silently ignore errors during unload
+      });
     } catch {
       // Silently ignore errors during unload
     }

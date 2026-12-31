@@ -145,6 +145,7 @@ export default function HlsVideoPlayer({
   });
   const [loadedMetadata, setLoadedMetadata] = useState(false);
   const [bufferTimeout, setBufferTimeout] = useState<NodeJS.Timeout>();
+  const dimsRafRef = useRef<number | null>(null);
   // native HLS playback has no MSE, so it recovers from pipeline errors
   // by reloading the source; one attempt per source
   const nativeRetryRef = useRef(0);
@@ -154,6 +155,23 @@ export default function HlsVideoPlayer({
   // hls.js and the element can both report one failure, so each source
   // toasts at most once
   const failureReportedRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      if (dimsRafRef.current !== null) {
+        cancelAnimationFrame(dimsRafRef.current);
+        dimsRafRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (bufferTimeout) {
+        clearTimeout(bufferTimeout);
+      }
+    };
+  }, [bufferTimeout]);
 
   const reportPlaybackFailure = useCallback(
     (code: number, message: string) => {
@@ -203,6 +221,10 @@ export default function HlsVideoPlayer({
 
   const handleLoadedMetadata = useCallback(() => {
     setLoadedMetadata(true);
+    if (dimsRafRef.current !== null) {
+      cancelAnimationFrame(dimsRafRef.current);
+      dimsRafRef.current = null;
+    }
     if (!videoRef.current) {
       return;
     }
@@ -220,6 +242,7 @@ export default function HlsVideoPlayer({
     let attempts = 0;
     const maxAttempts = 120; // ~2 seconds at 60fps
     const tryGetDims = () => {
+      dimsRafRef.current = null;
       if (!videoRef.current) return;
       const w = videoRef.current.videoWidth;
       const h = videoRef.current.videoHeight;
@@ -229,10 +252,10 @@ export default function HlsVideoPlayer({
       }
       if (attempts < maxAttempts) {
         attempts += 1;
-        requestAnimationFrame(tryGetDims);
+        dimsRafRef.current = requestAnimationFrame(tryGetDims);
       }
     };
-    requestAnimationFrame(tryGetDims);
+    dimsRafRef.current = requestAnimationFrame(tryGetDims);
   }, [videoRef, applyVideoDimensions]);
 
   useEffect(() => {
@@ -391,6 +414,14 @@ export default function HlsVideoPlayer({
     defaultPlaybackRate ?? 1,
   );
   const [mobileCtrlTimeout, setMobileCtrlTimeout] = useState<NodeJS.Timeout>();
+
+  useEffect(() => {
+    return () => {
+      if (mobileCtrlTimeout) {
+        clearTimeout(mobileCtrlTimeout);
+      }
+    };
+  }, [mobileCtrlTimeout]);
   const [controls, setControls] = useState(isMobile);
   const [controlsOpen, setControlsOpen] = useState(false);
   const [isSnapshotLoading, setIsSnapshotLoading] = useState(false);

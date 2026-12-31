@@ -29,7 +29,7 @@ export default function JSMpegPlayer({
   setStats,
   onPlaying,
 }: JSMpegPlayerProps) {
-  const url = `${baseUrl.replace(/^http/, "ws")}live/jsmpeg/${camera}`;
+  const url = `${baseUrl.replace(/^http/, "ws")}live/jsmpeg/${encodeURIComponent(camera)}`;
   const videoRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const internalContainerRef = useRef<HTMLDivElement | null>(null);
@@ -164,32 +164,28 @@ export default function JSMpegPlayer({
           socket.addEventListener("message", socketMessageHandler);
         }
 
-        // Update stats every second
-        statsIntervalRef.current = setInterval(() => {
-          const currentTimestamp = Date.now();
-          const timeDiff = (currentTimestamp - lastTimestampRef.current) / 1000; // in seconds
-          const bitrate = bytesReceivedRef.current / timeDiff / 1000; // in kBps
+        // Update stats every second when consumer requests them
+        if (setStats) {
+          statsIntervalRef.current = setInterval(() => {
+            const currentTimestamp = Date.now();
+            const timeDiff =
+              (currentTimestamp - lastTimestampRef.current) / 1000; // in seconds
+            const bitrate =
+              timeDiff > 0 ? bytesReceivedRef.current / timeDiff / 1000 : 0; // in kBps
 
-          setStats?.({
-            streamType: "jsmpeg",
-            bandwidth: Math.round(bitrate),
-            totalFrames: frameCount,
-            droppedFrames: undefined,
-            decodedFrames: undefined,
-            droppedFrameRate: undefined,
-          });
+            setStats({
+              streamType: "jsmpeg",
+              bandwidth: Math.round(bitrate),
+              totalFrames: frameCount,
+              droppedFrames: undefined,
+              decodedFrames: undefined,
+              droppedFrameRate: undefined,
+            });
 
-          bytesReceivedRef.current = 0;
-          lastTimestampRef.current = currentTimestamp;
-        }, 1000);
-
-        return () => {
-          if (statsIntervalRef.current) {
-            clearInterval(statsIntervalRef.current);
-            frameCount = 0;
-            statsIntervalRef.current = null;
-          }
-        };
+            bytesReceivedRef.current = 0;
+            lastTimestampRef.current = currentTimestamp;
+          }, 1000);
+        }
       }, 0);
 
       return () => {

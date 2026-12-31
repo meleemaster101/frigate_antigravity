@@ -39,9 +39,11 @@ import { isDesktop, isIOS, isMobile } from "react-device-detect";
 import { isPWA } from "@/utils/isPWA";
 import { isInIframe } from "@/utils/isIFrame";
 import { useTranslation } from "react-i18next";
+import { baseUrl } from "@/api/baseUrl";
 import WsMessageFeed from "@/components/ws/WsMessageFeed";
 
 const OLDER_LINES_CHUNK_SIZE = 100;
+const MAX_LOG_ENTRIES = 10000;
 const FOLLOW_THRESHOLD_PX = 40;
 
 // Desktop row height. Without it, virtua guesses 40px and the first render
@@ -111,11 +113,17 @@ function Logs() {
       if (!entries.length) return;
 
       const stick = isFollowing();
-      setLogState((prev) => ({
-        entries: [...prev.entries, ...entries],
-        shift: false,
-        stick,
-      }));
+      setLogState((prev) => {
+        const next = [...prev.entries, ...entries];
+        return {
+          entries:
+            next.length > MAX_LOG_ENTRIES
+              ? next.slice(next.length - MAX_LOG_ENTRIES)
+              : next,
+          shift: false,
+          stick,
+        };
+      });
     },
     [isFollowing],
   );
@@ -242,8 +250,16 @@ function Logs() {
     const processStreamChunk = (
       reader: ReadableStreamDefaultReader<Uint8Array>,
     ): Promise<void> => {
+      if (abortController.signal.aborted) {
+        return reader.cancel().catch(() => {});
+      }
       return reader.read().then(({ done, value }) => {
-        if (done) return;
+        if (done || abortController.signal.aborted) {
+          if (abortController.signal.aborted) {
+            return reader.cancel().catch(() => {});
+          }
+          return;
+        }
 
         // Decode the chunk and add it to our buffer
         buffer += decoder.decode(value, { stream: true });
@@ -269,7 +285,7 @@ function Logs() {
       });
     };
 
-    fetch(`api/logs/${logService}?stream=true`, {
+    fetch(`${baseUrl}api/logs/${encodeURIComponent(logService)}?stream=true`, {
       signal: abortController.signal,
     })
       .then((response): Promise<void> => {
@@ -304,19 +320,21 @@ function Logs() {
       return;
     }
 
+    let cancelled = false;
     setIsLoading(true);
     setFollow(true);
     scrolledUpRef.current = false;
     resetLines([]);
     lastFetchedIndexRef.current = -1;
     fetchInitialLogs().then(() => {
-      // Start streaming after initial load
-      if (!logSettings.disableStreaming) {
+      // Start streaming after initial load if still mounted/active
+      if (!cancelled && !logSettings.disableStreaming) {
         fetchLogsStream();
       }
     });
 
     return () => {
+      cancelled = true;
       abortControllerRef.current?.abort();
     };
     // we know that these deps are correct

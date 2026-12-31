@@ -61,7 +61,7 @@ export default function WebRtcPlayer({
   );
 
   const wsURL = useMemo(() => {
-    return `${baseUrl.replace(/^http/, "ws")}live/webrtc/api/ws?src=${camera}`;
+    return `${baseUrl.replace(/^http/, "ws")}live/webrtc/api/ws?src=${encodeURIComponent(camera)}`;
   }, [camera]);
 
   // error handler
@@ -158,7 +158,7 @@ export default function WebRtcPlayer({
   const startSignaling = useCallback((pc: RTCPeerConnection, ws: WebSocket) => {
     ws.addEventListener("open", () => {
       pc.addEventListener("icecandidate", (ev) => {
-        if (!ev.candidate) return;
+        if (!ev.candidate || ws.readyState !== WebSocket.OPEN) return;
         ws.send(
           JSON.stringify({
             type: "webrtc/candidate",
@@ -170,33 +170,54 @@ export default function WebRtcPlayer({
       pc.createOffer()
         .then((offer) => pc.setLocalDescription(offer))
         .then(() => {
+          if (ws.readyState !== WebSocket.OPEN) return;
           ws.send(
             JSON.stringify({
               type: "webrtc/offer",
               value: pc.localDescription?.sdp,
             }),
           );
+        })
+        .catch(() => {
+          // Ignore signaling errors if the peer connection was closed
         });
     });
 
     ws.addEventListener("message", (ev) => {
-      const msg = JSON.parse(ev.data);
-      if (msg.type === "webrtc/candidate") {
-        pc.addIceCandidate({ candidate: msg.value, sdpMid: "0" });
-      } else if (msg.type === "webrtc/answer") {
-        pc.setRemoteDescription({ type: "answer", sdp: msg.value });
+      if (typeof ev.data !== "string") return;
+      let msg: { type?: string; value?: string };
+      try {
+        msg = JSON.parse(ev.data);
+      } catch {
+        return;
+      }
+      if (msg.type === "webrtc/candidate" && msg.value) {
+        pc.addIceCandidate({ candidate: msg.value, sdpMid: "0" }).catch(
+          () => {},
+        );
+      } else if (msg.type === "webrtc/answer" && msg.value) {
+        pc.setRemoteDescription({ type: "answer", sdp: msg.value }).catch(
+          () => {},
+        );
       }
     });
   }, []);
 
   const connect = useCallback(
-    async (aPc: Promise<RTCPeerConnection | undefined>) => {
+    async (
+      aPc: Promise<RTCPeerConnection | undefined>,
+      isCancelled: () => boolean,
+    ) => {
       if (!aPc) {
         return;
       }
 
       const pc = await aPc;
       if (!pc) {
+        return;
+      }
+      if (isCancelled()) {
+        pc.close();
         return;
       }
 
@@ -216,11 +237,13 @@ export default function WebRtcPlayer({
       return;
     }
 
+    let cancelled = false;
     // No mic here. It's a separate connection, so toggling talk never reloads.
     const aPc = PeerConnection("video+audio");
-    connect(aPc);
+    connect(aPc, () => cancelled);
 
     return () => {
+      cancelled = true;
       if (wsRef.current) {
         wsRef.current.close();
         wsRef.current = null;
@@ -272,7 +295,13 @@ export default function WebRtcPlayer({
       // go2rtc sends an error instead of an answer when it can't attach the
       // microphone to the camera's backchannel.
       ws.addEventListener("message", (ev) => {
-        const msg = JSON.parse(ev.data);
+        if (typeof ev.data !== "string") return;
+        let msg: { type?: string; value?: string };
+        try {
+          msg = JSON.parse(ev.data);
+        } catch {
+          return;
+        }
         if (msg.type !== "error" || cancelled) {
           return;
         }
@@ -317,8 +346,16 @@ export default function WebRtcPlayer({
       return;
     }
 
-    videoRef.current.requestPictureInPicture();
+    videoRef.current.requestPictureInPicture().catch(() => {});
   }, [pip, videoRef]);
+
+  useEffect(() => {
+    return () => {
+      if (bufferTimeout) {
+        clearTimeout(bufferTimeout);
+      }
+    };
+  }, [bufferTimeout]);
 
   // control volume
 

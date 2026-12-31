@@ -113,6 +113,13 @@ export default function ChatPage() {
     document.title = t("documentTitle");
   }, [t]);
 
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, []);
+
   // Auto-scroll to bottom when messages change, but only if near bottom
   useEffect(() => {
     if (!autoScroll) return;

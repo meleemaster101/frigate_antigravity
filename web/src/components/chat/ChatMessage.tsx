@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from "react";
+import { memo, useState, useEffect, useRef, useCallback } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { useTranslation } from "react-i18next";
@@ -22,6 +22,16 @@ import { baseUrl } from "@/api/baseUrl";
 
 // Assistant output can carry prompt-injected URLs, and the browser fetches
 // images without a click, so only same-origin links and read-only image routes render.
+function isSafeLinkUrl(url: string | undefined): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url, baseUrl);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 function isSameOrigin(url: string | undefined): boolean {
   if (!url) return false;
   try {
@@ -93,7 +103,7 @@ function formatRate(rate: number | undefined): string | null {
   return rate >= 10 ? rate.toFixed(0) : rate.toFixed(1);
 }
 
-export function MessageBubble({
+export const MessageBubble = memo(function MessageBubble({
   role,
   content,
   messageIndex = 0,
@@ -107,10 +117,20 @@ export function MessageBubble({
   const [isEditing, setIsEditing] = useState(false);
   const [draftContent, setDraftContent] = useState(content);
   const editInputRef = useRef<HTMLTextAreaElement>(null);
+  const copyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     setDraftContent(content);
   }, [content]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimeoutRef.current !== null) {
+        clearTimeout(copyTimeoutRef.current);
+        copyTimeoutRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (isEditing) {
@@ -130,7 +150,13 @@ export function MessageBubble({
     if (await copy(text)) {
       setCopied(true);
       toast.success(t("button.copiedToClipboard", { ns: "common" }));
-      setTimeout(() => setCopied(false), 2000);
+      if (copyTimeoutRef.current !== null) {
+        clearTimeout(copyTimeoutRef.current);
+      }
+      copyTimeoutRef.current = setTimeout(() => {
+        copyTimeoutRef.current = null;
+        setCopied(false);
+      }, 2000);
     }
   }, [content, t]);
 
@@ -282,16 +308,22 @@ export function MessageBubble({
                   ) : (
                     <>{alt}</>
                   ),
-                a: ({ node: _n, href, ...props }) =>
-                  isSameOrigin(href) ? (
-                    <a href={href} {...props} />
+                a: ({ node: _n, href, children, ...props }) =>
+                  !isSafeLinkUrl(href) ? (
+                    <>{children}</>
+                  ) : isSameOrigin(href) ? (
+                    <a href={href} {...props}>
+                      {children}
+                    </a>
                   ) : (
                     <a
                       href={href}
                       target="_blank"
                       rel="noopener noreferrer"
                       {...props}
-                    />
+                    >
+                      {children}
+                    </a>
                   ),
               }}
             >
@@ -366,4 +398,4 @@ export function MessageBubble({
       </div>
     </div>
   );
-}
+});

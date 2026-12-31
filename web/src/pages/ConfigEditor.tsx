@@ -211,13 +211,17 @@ function ConfigEditor() {
       return;
     }
 
-    modelRef.current.onDidChangeContent(() => {
+    const disposable = modelRef.current.onDidChangeContent(() => {
       if (modelRef.current?.getValue() != rawConfig) {
         setHasChanges(true);
       } else {
         setHasChanges(false);
       }
     });
+
+    return () => {
+      disposable.dispose();
+    };
   }, [rawConfig]);
 
   useEffect(() => {

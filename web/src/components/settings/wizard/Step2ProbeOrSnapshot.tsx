@@ -141,9 +141,11 @@ export default function Step2ProbeOrSnapshot({
               },
             );
             const snapshotBlob = snapshotResponse.data;
-            snapshotBase64 = await new Promise<string>((resolve) => {
+            snapshotBase64 = await new Promise<string>((resolve, reject) => {
               const reader = new FileReader();
               reader.onload = () => resolve(reader.result as string);
+              reader.onerror = () =>
+                reject(reader.error ?? new Error("Failed to read snapshot"));
               reader.readAsDataURL(snapshotBlob);
             });
           } catch {
@@ -330,9 +332,9 @@ export default function Step2ProbeOrSnapshot({
         .filter((key) => key in templates)
         .map((key) =>
           templates[key]
-            .replace("{username}", data.username || "")
-            .replace("{password}", data.password || "")
-            .replace("{host}", host),
+            .replace("{username}", () => encodeURIComponent(data.username || ""))
+            .replace("{password}", () => encodeURIComponent(data.password || ""))
+            .replace("{host}", () => host),
         );
     },
     [onUpdate],
@@ -353,9 +355,9 @@ export default function Step2ProbeOrSnapshot({
 
       return [
         brand.template
-          .replace("{username}", data.username || "")
-          .replace("{password}", data.password || "")
-          .replace("{host}", data.host),
+          .replace("{username}", () => encodeURIComponent(data.username || ""))
+          .replace("{password}", () => encodeURIComponent(data.password || ""))
+          .replace("{host}", () => data.host || ""),
       ];
     },
     [generateDynamicStreamUrls],
