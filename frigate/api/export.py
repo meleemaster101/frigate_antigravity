@@ -3,6 +3,7 @@
 import contextlib
 import datetime
 import logging
+import math
 import os
 import random
 import string
@@ -252,17 +253,24 @@ def _get_item_recording_export_errors(
         if stream != ExportStreamEnum.auto:
             query = query.where(Recordings.stream_type == stream.value)
 
-        recording_ranges = list(query.iterator())
+        import bisect
+
+        recording_ranges = sorted(
+            (rec.start_time, rec.end_time) for rec in query.iterator()
+        )
+        prefix_max_end: list[float] = []
+        running_max = float("-inf")
+        for _, rec_end in recording_ranges:
+            if rec_end > running_max:
+                running_max = rec_end
+            prefix_max_end.append(running_max)
+        rec_starts = [r[0] for r in recording_ranges]
 
         for index, start_time, end_time in indexed_ranges:
-            has_recording = any(
-                (
-                    start_time <= rec.start_time <= end_time
-                    or start_time <= rec.end_time <= end_time
-                    or (start_time > rec.start_time and end_time < rec.end_time)
-                )
-                for rec in recording_ranges
-            )
+            # Find the last recording starting at or before end_time; an overlap
+            # exists iff some recording with start <= end_time has end >= start_time.
+            pos = bisect.bisect_right(rec_starts, end_time) - 1
+            has_recording = pos >= 0 and prefix_max_end[pos] >= start_time
             if not has_recording:
                 errors[index] = _no_recordings_message(stream)
 
@@ -913,6 +921,28 @@ def export_recording(
     if camera_validation_error is not None:
         return camera_validation_error
 
+    if (
+        not math.isfinite(start_time)
+        or not math.isfinite(end_time)
+        or end_time <= start_time
+    ):
+        return JSONResponse(
+            content={
+                "success": False,
+                "message": "end_time must be greater than start_time.",
+            },
+            status_code=400,
+        )
+
+    if current_user["role"] != "admin" and (end_time - start_time) > 24 * 3600:
+        return JSONResponse(
+            content={
+                "success": False,
+                "message": "Export duration cannot exceed 24 hours for non-admin users.",
+            },
+            status_code=400,
+        )
+
     playback_source = body.source
     friendly_name = body.name
     existing_image, image_validation_error = _sanitize_existing_image(
@@ -1109,6 +1139,28 @@ def export_recording_custom(
     # Validate user-provided ffmpeg args to prevent injection and add to cases.
     # Admin users are trusted and skip validation.
     is_admin = request.headers.get("remote-role", "") == "admin"
+
+    if (
+        not math.isfinite(start_time)
+        or not math.isfinite(end_time)
+        or end_time <= start_time
+    ):
+        return JSONResponse(
+            content={
+                "success": False,
+                "message": "end_time must be greater than start_time.",
+            },
+            status_code=400,
+        )
+
+    if not is_admin and (end_time - start_time) > 24 * 3600:
+        return JSONResponse(
+            content={
+                "success": False,
+                "message": "Export duration cannot exceed 24 hours for non-admin users.",
+            },
+            status_code=400,
+        )
 
     playback_source = body.source
     friendly_name = body.name

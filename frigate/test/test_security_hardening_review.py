@@ -832,6 +832,376 @@ class TestSecurityHardeningHttp(BaseTestHttp):
                 r = client.get(ep, headers={"sec-fetch-site": "cross-site"})
                 self.assertEqual(r.status_code, 401, ep)
 
+    def test_wave2_security_hardening(self):
+        import asyncio
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import AsyncMock
+
+        from frigate.api import auth as auth_api
+        from frigate.api import chat as chat_api
+        from frigate.api import media as media_api
+        from frigate.api.event import _build_recognized_license_plate_clause
+        from frigate.config import GenAIConfig, GenAIProviderEnum
+        from frigate.const import REDACTED_CREDENTIAL_SENTINEL
+        from frigate.db import sqlitevecq
+        from frigate.jobs import debug_replay as debug_replay_mod
+        from frigate.jobs import manager as job_manager
+        from frigate.types import JobStatusTypesEnum
+
+        # 1. License plate regex caps, length cap, and syntax validation
+        self.assertIsNotNone(
+            _build_recognized_license_plate_clause(
+                ",".join(f"P{i}" for i in range(11))
+            )[1]
+        )
+        self.assertIsNotNone(_build_recognized_license_plate_clause("A" * 129)[1])
+        self.assertIsNotNone(_build_recognized_license_plate_clause("[unclosed")[1])
+        self.assertEqual(sqlitevecq.REGEXP_TIMEOUT_SECONDS, 0.05)
+
+        # 2. Atomic try_start_job & debug_replay startup cleanup
+        with job_manager._job_locks_guard:
+            job_manager._current_jobs.pop("w2_test_job", None)
+        barrier = threading.Barrier(4)
+
+        def _race_start(idx: int):
+            job = SimpleNamespace(
+                id=f"j-{idx}",
+                job_type="w2_test_job",
+                status=JobStatusTypesEnum.queued,
+            )
+            barrier.wait()
+            return job_manager.try_start_job(job)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(_race_start, range(4)))
+        self.assertEqual(sum(1 for r in results if r is None), 1)
+        job_manager._current_jobs.pop("w2_test_job", None)
+
+        fake_source = SimpleNamespace(
+            source_camera="front_door",
+            start_ts=10.0,
+            end_ts=20.0,
+            validate=lambda: None,
+        )
+        fake_mgr = SimpleNamespace(
+            active=False,
+            mark_starting=MagicMock(side_effect=RuntimeError("boom")),
+            clear_session=MagicMock(),
+        )
+        with self.assertRaises(RuntimeError):
+            debug_replay_mod.start_debug_replay_job(
+                source=fake_source,
+                frigate_config=SimpleNamespace(cameras={"front_door": object()}),
+                config_publisher=MagicMock(),
+                replay_manager=fake_mgr,
+            )
+        self.assertIsNone(job_manager._current_jobs.get(debug_replay_mod.JOB_TYPE))
+        fake_mgr.clear_session.assert_called_once()
+
+        # 3. Preview cache cleanup & range validator
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stale = os.path.join(tmpdir, "preview_old.mp4")
+            fresh = os.path.join(tmpdir, "preview_new.mp4")
+            with open(stale, "wb") as f:
+                f.write(b"x")
+            with open(fresh, "wb") as f:
+                f.write(b"y")
+            old_ts = time.time() - 700
+            os.utime(stale, (old_ts, old_ts))
+            media_api._cleanup_preview_cache(tmpdir)
+            self.assertFalse(os.path.exists(stale))
+            self.assertTrue(os.path.exists(fresh))
+        self.assertFalse(media_api._validate_preview_range(100, 100))
+        self.assertFalse(media_api._validate_preview_range(100, 5000))
+        self.assertTrue(media_api._validate_preview_range(100, 700))
+
+        # 4. Chat approval forgery / replay / cross-user protection
+        with chat_api._PENDING_APPROVAL_LOCK:
+            chat_api._PENDING_APPROVAL_CALLS.clear()
+        chat_api._record_pending_approvals(
+            "alice",
+            ("front_door",),
+            [
+                {
+                    "id": "c1",
+                    "name": "create_export",
+                    "arguments": {"camera": "front_door"},
+                }
+            ],
+        )
+        # Wrong user cannot approve
+        eff, invalid = chat_api._verify_and_consume_pending_approvals(
+            "bob",
+            ("front_door",),
+            [
+                {
+                    "id": "c1",
+                    "name": "create_export",
+                    "arguments": {"camera": "front_door"},
+                }
+            ],
+            {"create_export"},
+            {"c1": "approve"},
+        )
+        self.assertEqual(eff["c1"], "reject")
+        self.assertEqual(invalid, ["c1"])
+        # Modified arguments cannot approve
+        chat_api._record_pending_approvals(
+            "alice",
+            ("front_door",),
+            [
+                {
+                    "id": "c2",
+                    "name": "create_export",
+                    "arguments": {"camera": "front_door"},
+                }
+            ],
+        )
+        eff, invalid = chat_api._verify_and_consume_pending_approvals(
+            "alice",
+            ("front_door",),
+            [
+                {
+                    "id": "c2",
+                    "name": "create_export",
+                    "arguments": {"camera": "back_door"},
+                }
+            ],
+            {"create_export"},
+            {"c2": "approve"},
+        )
+        self.assertEqual(eff["c2"], "reject")
+        self.assertEqual(invalid, ["c2"])
+        # Valid single-use approval succeeds once, replay fails
+        chat_api._record_pending_approvals(
+            "alice",
+            ("front_door",),
+            [
+                {
+                    "id": "c3",
+                    "name": "create_export",
+                    "arguments": {"camera": "front_door"},
+                }
+            ],
+        )
+        eff1, _ = chat_api._verify_and_consume_pending_approvals(
+            "alice",
+            ("front_door",),
+            [
+                {
+                    "id": "c3",
+                    "name": "create_export",
+                    "arguments": {"camera": "front_door"},
+                }
+            ],
+            {"create_export"},
+            {"c3": "approve"},
+        )
+        eff2, _ = chat_api._verify_and_consume_pending_approvals(
+            "alice",
+            ("front_door",),
+            [
+                {
+                    "id": "c3",
+                    "name": "create_export",
+                    "arguments": {"camera": "front_door"},
+                }
+            ],
+            {"create_export"},
+            {"c3": "approve"},
+        )
+        self.assertEqual(eff1["c3"], "approve")
+        self.assertEqual(eff2["c3"], "reject")
+
+        # 5. HTTP checks: query bounds, GET /config filtering, genai_probe isolation,
+        # export/VOD/MJPEG limits, and onvif_probe client cleanup
+        self.minimal_config["auth"] = {
+            "enabled": True,
+            "roles": {"front_only": ["front_door"], "back_only": ["back_door"]},
+        }
+        self.minimal_config["cameras"]["back_door"] = self.minimal_config["cameras"][
+            "front_door"
+        ]
+        self.minimal_config["camera_groups"] = {
+            "indoor": {"cameras": ["back_door"]},
+            "mixed": {"cameras": ["front_door", "back_door"]},
+        }
+        app = self.create_app()
+        app.frigate_config.genai["main"] = GenAIConfig(
+            provider=GenAIProviderEnum.openai,
+            api_key="real-secret-key",
+            base_url="https://api.openai.com/v1",
+            model="gpt-4o-mini",
+            roles=[],
+        )
+
+        with AuthTestClient(app) as client:
+            # Query parameter bounds
+            self.assertEqual(client.get("/timeline?limit=99999").status_code, 422)
+            self.assertEqual(client.get("/events?limit=99999").status_code, 422)
+            self.assertEqual(client.get("/events/explore?limit=999").status_code, 422)
+            self.assertEqual(client.get("/review?limit=99999").status_code, 422)
+            self.assertEqual(
+                client.get(
+                    "/events?recognized_license_plate="
+                    + ",".join(f"P{i}" for i in range(11))
+                ).status_code,
+                400,
+            )
+
+            # GET /config hides forbidden camera names from auth.roles & camera_groups
+            app.dependency_overrides[auth_api.get_allowed_cameras_for_filter] = lambda: [
+                "front_door"
+            ]
+            cfg_resp = client.get(
+                "/config", headers={"remote-user": "u", "remote-role": "front_only"}
+            )
+            self.assertEqual(cfg_resp.status_code, 200)
+            cfg_json = cfg_resp.json()
+            self.assertNotIn("back_door", cfg_json["auth"]["roles"]["back_only"])
+            self.assertNotIn("indoor", cfg_json["camera_groups"])
+            self.assertEqual(
+                cfg_json["camera_groups"]["mixed"]["cameras"], ["front_door"]
+            )
+            app.dependency_overrides.pop(auth_api.get_allowed_cameras_for_filter, None)
+
+            # POST /genai/probe does NOT forward saved api_key to different base_url
+            captured_cfgs = []
+
+            class _FakeProvider:
+                def __init__(self, cfg, timeout=None, validate_model=False):
+                    captured_cfgs.append(cfg)
+
+                def list_models(self):
+                    return ["m1"]
+
+            with (
+                patch("frigate.api.app.load_providers"),
+                patch.dict(
+                    "frigate.api.app.PROVIDERS",
+                    {GenAIProviderEnum.openai: _FakeProvider},
+                    clear=False,
+                ),
+            ):
+                r = client.post(
+                    "/genai/probe",
+                    json={
+                        "name": "main",
+                        "provider": "openai",
+                        "api_key": REDACTED_CREDENTIAL_SENTINEL,
+                        "base_url": "https://evil.example/v1",
+                    },
+                    headers={"remote-user": "admin", "remote-role": "admin"},
+                )
+            self.assertEqual(r.status_code, 200)
+            self.assertIsNone(captured_cfgs[0].api_key)
+
+            # Export duration cap for non-admins & reversed range rejection
+            r_rev = client.post(
+                "/export/front_door/start/2000/end/1000",
+                json={"source": "recordings"},
+                headers={"remote-user": "v", "remote-role": "viewer"},
+            )
+            self.assertEqual(r_rev.status_code, 400)
+            with patch(
+                "frigate.api.export.get_current_user",
+                return_value={"username": "v", "role": "viewer"},
+            ):
+                r_long = client.post(
+                    "/export/front_door/start/1000/end/200000",
+                    json={"source": "recordings"},
+                    headers={"remote-user": "v", "remote-role": "viewer"},
+                )
+            self.assertEqual(r_long.status_code, 400)
+
+            # VOD 7-day range cap & preview past-hour range cap
+            self.assertEqual(
+                client.get("/vod/front_door/start/1000/end/9999999").status_code, 400
+            )
+            self.assertEqual(
+                client.get("/front_door/start/1000/end/9999/preview.gif").status_code,
+                400,
+            )
+
+            # MJPEG concurrency cap returns 429
+            with media_api._mjpeg_streams_lock:
+                prev_mjpeg = media_api._active_mjpeg_streams
+                media_api._active_mjpeg_streams = media_api._MAX_MJPEG_STREAMS
+            try:
+                self.assertEqual(client.get("/front_door").status_code, 429)
+            finally:
+                with media_api._mjpeg_streams_lock:
+                    media_api._active_mjpeg_streams = prev_mjpeg
+
+            # onvif_probe closes all created digest httpx.AsyncClient instances
+            fake_client = SimpleNamespace(aclose=AsyncMock())
+
+            def _fake_transport(username, password, clients=None):
+                if clients is not None:
+                    clients.append(fake_client)
+                return object()
+
+            fake_cam = SimpleNamespace(
+                create_devicemgmt_service=AsyncMock(
+                    side_effect=RuntimeError("probe fail")
+                ),
+                close=AsyncMock(),
+            )
+
+            async def _fake_connect(*args, clients=None, **kwargs):
+                _fake_transport("u", "p", clients=clients)
+                return fake_cam
+
+            with (
+                patch("frigate.api.camera._connect_onvif_camera", _fake_connect),
+                patch("frigate.api.camera._build_digest_transport", _fake_transport),
+            ):
+                resp = client.get(
+                    "/onvif/probe?host=10.0.0.5&username=u&password=p&auth_type=digest"
+                )
+            self.assertEqual(resp.status_code, 200)
+            fake_client.aclose.assert_awaited_once()
+
+        # 6. _execute_find_similar_objects rejects disallowed anchor with anchor_not_found
+        Event.create(
+            id="evt_hidden",
+            label="car",
+            camera="back_door",
+            start_time=100,
+            end_time=110,
+            top_score=0.9,
+            score=0.9,
+            false_positive=False,
+            zones=[],
+            thumbnail="",
+            has_clip=True,
+            has_snapshot=False,
+            region=[0, 0, 1, 1],
+            box=[0, 0, 1, 1],
+            area=1,
+            ratio=1.0,
+            plus_id="",
+            model_hash="",
+            detector_type="",
+            model_type="",
+            data={},
+        )
+        req_chat = SimpleNamespace(
+            app=SimpleNamespace(
+                frigate_config=SimpleNamespace(
+                    semantic_search=SimpleNamespace(enabled=True)
+                ),
+                embeddings=object(),
+            )
+        )
+        res = asyncio.run(
+            chat_api._execute_find_similar_objects(
+                req_chat, {"event_id": "evt_hidden"}, ["front_door"]
+            )
+        )
+        self.assertEqual(res["error"], "anchor_not_found")
+
 
 if __name__ == "__main__":
     unittest.main()

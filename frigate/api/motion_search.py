@@ -135,22 +135,51 @@ async def start_motion_search(
             status_code=404,
         )
 
-    # Validate polygon has at least 3 points
-    if len(body.polygon_points) < 3:
+    import math
+
+    # Validate polygon has between 3 and 64 finite normalized [x, y] points
+    if not (3 <= len(body.polygon_points) <= 64):
         return JSONResponse(
             content={
                 "success": False,
-                "message": "Polygon must have at least 3 points",
+                "message": "Polygon must have between 3 and 64 points",
             },
             status_code=400,
         )
+    for pt in body.polygon_points:
+        if len(pt) != 2 or not all(
+            isinstance(v, (int, float)) and math.isfinite(v) and 0.0 <= v <= 1.0
+            for v in pt
+        ):
+            return JSONResponse(
+                content={
+                    "success": False,
+                    "message": "Polygon points must be [x, y] pairs within [0, 1]",
+                },
+                status_code=400,
+            )
 
     # Validate time range
-    if body.start_time >= body.end_time:
+    if (
+        not math.isfinite(body.start_time)
+        or not math.isfinite(body.end_time)
+        or body.start_time >= body.end_time
+    ):
         return JSONResponse(
             content={
                 "success": False,
                 "message": "Start time must be before end time",
+            },
+            status_code=400,
+        )
+    max_window = (
+        30 * 86400 if request.headers.get("remote-role", "") == "admin" else 7 * 86400
+    )
+    if body.end_time - body.start_time > max_window:
+        return JSONResponse(
+            content={
+                "success": False,
+                "message": f"Search window exceeds maximum of {max_window // 86400} days",
             },
             status_code=400,
         )

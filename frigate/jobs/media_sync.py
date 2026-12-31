@@ -13,8 +13,6 @@ from frigate.jobs.job import Job
 from frigate.jobs.manager import (
     get_current_job,
     get_job_by_id,
-    job_is_running,
-    set_current_job,
 )
 from frigate.types import JobStatusTypesEnum
 from frigate.util.media import sync_all_media, write_orphan_report
@@ -118,15 +116,7 @@ def start_media_sync_job(
 
     Returns job ID on success, None if job already running.
     """
-    # Check if a job is already running
-    if job_is_running("media_sync"):
-        current = get_current_job("media_sync")
-        logger.warning(
-            f"Media sync job {current.id if current else 'unknown'} is already running. Rejecting new request."
-        )
-        return None
-
-    # Create and start new job
+    # Create and atomically register new job
     job = MediaSyncJob(
         dry_run=dry_run,
         media_types=media_types or ["all"],
@@ -134,8 +124,16 @@ def start_media_sync_job(
         verbose=verbose,
     )
 
+    from frigate.jobs.manager import try_start_job
+
+    existing = try_start_job(job)
+    if existing is not None:
+        logger.warning(
+            f"Media sync job {existing.id} is already running. Rejecting new request."
+        )
+        return None
+
     logger.debug(f"Creating new media sync job: {job.id}")
-    set_current_job(job)
 
     # Start the background runner
     runner = MediaSyncRunner(job)

@@ -13,7 +13,7 @@ class EventsQueryParams(BaseModel):
     attributes: str | None = "all"
     zone: str | None = "all"
     zones: str | None = "all"
-    limit: int | None = 100
+    limit: int | None = Field(default=100, ge=1, le=5000)
     offset: int | None = Field(0, ge=0)
     after: float | None = None
     before: float | None = None
@@ -54,7 +54,7 @@ class EventsSearchQueryParams(BaseModel):
         ),
         deprecated=True,
     )
-    limit: int | None = 50
+    limit: int | None = Field(default=50, ge=1, le=500)
     offset: int | None = Field(0, ge=0)
     cameras: str | None = "all"
     labels: str | None = "all"

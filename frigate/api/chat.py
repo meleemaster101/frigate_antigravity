@@ -44,7 +44,11 @@ from frigate.api.defs.response.chat_response import (
 )
 from frigate.api.defs.tags import Tags
 from frigate.api.event import _build_attribute_filter_clause, events
-from frigate.api.export import _build_export_job, _validate_export_source
+from frigate.api.export import (
+    _build_export_job,
+    _validate_export_source,
+    _visible_export_cases,
+)
 from frigate.config import FrigateConfig
 from frigate.config.classification import SemanticSearchModelEnum
 from frigate.genai.prompts import (
@@ -442,16 +446,34 @@ async def _execute_find_similar_objects(
             "message": f"Could not find event {event_id}.",
         }
 
+    if anchor.camera not in allowed_cameras:
+        return {
+            "error": "anchor_not_found",
+            "message": f"Could not find event {event_id}.",
+        }
+
     # 3. Parse params.
     after = parse_iso_to_timestamp(arguments.get("after"))
     before = parse_iso_to_timestamp(arguments.get("before"))
+
+    similarity_mode = arguments.get("similarity_mode", "fused")
+    if similarity_mode not in ("visual", "semantic", "fused"):
+        similarity_mode = "fused"
 
     cameras = arguments.get("cameras")
     if cameras:
         # Respect RBAC: intersect with the user's allowed cameras.
         cameras = [c for c in cameras if c in allowed_cameras]
     else:
-        cameras = list(allowed_cameras) if allowed_cameras else None
+        cameras = list(allowed_cameras)
+
+    if not cameras:
+        return {
+            "anchor": hydrate_event(anchor),
+            "results": [],
+            "similarity_mode": similarity_mode,
+            "candidate_truncated": False,
+        }
 
     labels = arguments.get("labels") or [anchor.label]
     sub_labels = arguments.get("sub_labels")
@@ -461,10 +483,6 @@ async def _execute_find_similar_objects(
         zones = _resolve_zones(
             zones, request.app.frigate_config, cameras or list(allowed_cameras)
         )
-
-    similarity_mode = arguments.get("similarity_mode", "fused")
-    if similarity_mode not in ("visual", "semantic", "fused"):
-        similarity_mode = "fused"
 
     min_score = arguments.get("min_score")
     limit = int(arguments.get("limit", 10))
@@ -799,7 +817,9 @@ def _execute_get_categorized_object_names(
     return {"names": names}
 
 
-def _execute_get_export_cases(allowed_cameras: list[str]) -> dict[str, Any]:
+def _execute_get_export_cases(
+    allowed_cameras: list[str], request: Request | None = None
+) -> dict[str, Any]:
     """List export cases with how many accessible exports each one holds."""
     from peewee import fn
 
@@ -811,8 +831,25 @@ def _execute_get_export_cases(allowed_cameras: list[str]) -> dict[str, Any]:
     )
     counts = {case_id: count for case_id, count in count_rows}
 
+    if request is not None:
+        case_query = _visible_export_cases(request, allowed_cameras).order_by(
+            ExportCase.created_at.desc()
+        )
+    else:
+        disallowed_only_cases = set(
+            row[0]
+            for row in Export.select(Export.export_case)
+            .where(Export.export_case.is_null(False))
+            .distinct()
+            .tuples()
+            if row[0] not in counts
+        )
+        case_query = ExportCase.select().order_by(ExportCase.created_at.desc())
+        if disallowed_only_cases:
+            case_query = case_query.where(ExportCase.id.not_in(disallowed_only_cases))
+
     cases: list[dict[str, Any]] = []
-    for case in ExportCase.select().order_by(ExportCase.created_at.desc()):
+    for case in case_query:
         created_at = case.created_at
         cases.append(
             {
@@ -1038,7 +1075,7 @@ async def _execute_tool_internal(
     elif tool_name == "get_recap":
         return _execute_get_recap(arguments, allowed_cameras)
     elif tool_name == "get_export_cases":
-        return _execute_get_export_cases(allowed_cameras)
+        return _execute_get_export_cases(allowed_cameras, request=request)
     elif tool_name == "create_export":
         return await _execute_create_export(request, arguments, allowed_cameras)
     elif tool_name == "get_event_image":
@@ -1336,6 +1373,91 @@ def _tool_calls_awaiting_approval(
     ]
 
 
+_PENDING_APPROVAL_TTL_SECONDS = 1800
+_PENDING_APPROVAL_MAX_ENTRIES = 512
+_PENDING_APPROVAL_LOCK = threading.Lock()
+_PENDING_APPROVAL_CALLS: OrderedDict[
+    tuple[str, tuple[str, ...], str], tuple[str, str, float]
+] = OrderedDict()
+
+
+def _canonical_tool_args(arguments: dict[str, Any] | None) -> str:
+    return json.dumps(arguments or {}, sort_keys=True, separators=(",", ":"))
+
+
+def _prune_pending_approvals(now: float) -> None:
+    expired_keys = [
+        k
+        for k, (_name, _args, issued_at) in _PENDING_APPROVAL_CALLS.items()
+        if (now - issued_at) > _PENDING_APPROVAL_TTL_SECONDS
+    ]
+    for k in expired_keys:
+        _PENDING_APPROVAL_CALLS.pop(k, None)
+    while len(_PENDING_APPROVAL_CALLS) >= _PENDING_APPROVAL_MAX_ENTRIES:
+        _PENDING_APPROVAL_CALLS.popitem(last=False)
+
+
+def _record_pending_approvals(
+    username: str,
+    cameras_key: tuple[str, ...],
+    tool_calls: list[dict[str, Any]],
+) -> None:
+    now = time.monotonic()
+    with _PENDING_APPROVAL_LOCK:
+        _prune_pending_approvals(now)
+        for tc in tool_calls:
+            key = (username, cameras_key, tc["id"])
+            _PENDING_APPROVAL_CALLS[key] = (
+                tc["name"],
+                _canonical_tool_args(tc.get("arguments")),
+                now,
+            )
+            _PENDING_APPROVAL_CALLS.move_to_end(key)
+
+
+def _verify_and_consume_pending_approvals(
+    username: str,
+    cameras_key: tuple[str, ...],
+    pending_tool_calls: list[dict[str, Any]],
+    write_tools: set[str],
+    decisions: dict[str, str],
+) -> tuple[dict[str, str], list[str]]:
+    """Verify approved write tool calls match server-issued pending entries.
+
+    Returns (effective_decisions, invalid_call_ids). Any forged, expired, or
+    replayed approval is forced to 'reject'.
+    """
+    now = time.monotonic()
+    effective = dict(decisions)
+    invalid_ids: list[str] = []
+    with _PENDING_APPROVAL_LOCK:
+        for tc in pending_tool_calls:
+            if tc["name"] not in write_tools:
+                continue
+            call_id = tc["id"]
+            if effective.get(call_id) != "approve":
+                # Clean up any recorded entry on reject too.
+                _PENDING_APPROVAL_CALLS.pop((username, cameras_key, call_id), None)
+                continue
+            key = (username, cameras_key, call_id)
+            record = _PENDING_APPROVAL_CALLS.pop(key, None)
+            if (
+                record is None
+                or (now - record[2]) > _PENDING_APPROVAL_TTL_SECONDS
+                or record[0] != tc["name"]
+                or record[1] != _canonical_tool_args(tc.get("arguments"))
+            ):
+                logger.warning(
+                    "Rejected unverified/expired/forged approval for tool %s (id: %s, user: %s)",
+                    tc["name"],
+                    call_id,
+                    username,
+                )
+                effective[call_id] = "reject"
+                invalid_ids.append(call_id)
+    return effective, invalid_ids
+
+
 def _rejection_message(tool_names: list[str]) -> dict[str, Any]:
     """User message telling the model a rejected call should not proceed.
 
@@ -1589,6 +1711,7 @@ async def chat_completion(
     # Resume after an approval pause: run the tail's tool calls (honoring the
     # client's decisions) before asking the model for anything new.
     resume_pending = _pending_tool_calls_from_tail(conversation)
+    approval_username = request.headers.get("remote-user", "")
 
     logger.debug(
         f"Starting chat completion with {len(conversation)} message(s), "
@@ -1602,6 +1725,7 @@ async def chat_completion(
         async def stream_body_llm():
             nonlocal conversation, stream_iterations
             pending: list[dict[str, Any]] | None = resume_pending
+            pending_from_llm = False
 
             def _emit(payload: dict[str, Any]) -> bytes:
                 return json.dumps(payload).encode("utf-8") + b"\n"
@@ -1659,6 +1783,7 @@ async def chat_completion(
                                     )
                                 )
                                 pending = requested
+                                pending_from_llm = True
                                 break
                             # Streaming never appends the final assistant message
                             # to the conversation, so add it to the chain.
@@ -1679,6 +1804,10 @@ async def chat_completion(
 
                 awaiting = _tool_calls_awaiting_approval(pending, body, write_tools)
                 if awaiting:
+                    if pending_from_llm:
+                        _record_pending_approvals(
+                            approval_username, cameras_key, awaiting
+                        )
                     # Pause before running write tools. The client shows the
                     # calls, collects decisions, and resends the chain.
                     yield _emit_chain()
@@ -1689,16 +1818,24 @@ async def chat_completion(
                 if await request.is_disconnected():
                     logger.debug("Client disconnected before tool execution")
                     return
+                effective_decisions, _invalid = _verify_and_consume_pending_approvals(
+                    approval_username,
+                    cameras_key,
+                    pending,
+                    write_tools,
+                    body.tool_decisions,
+                )
                 (
                     _executed_calls,
                     tool_results,
                     extra_msgs,
                 ) = await _execute_pending_tools(
-                    pending, request, allowed_cameras, decisions=body.tool_decisions
+                    pending, request, allowed_cameras, decisions=effective_decisions
                 )
                 conversation.extend(tool_results)
                 conversation.extend(extra_msgs)
                 pending = None
+                pending_from_llm = False
                 # Emit the running chain so the client can render tool
                 # calls live and replay them verbatim next turn.
                 yield _emit_chain()
@@ -1726,6 +1863,7 @@ async def chat_completion(
 
     try:
         pending_tool_calls = resume_pending
+        pending_from_llm = False
         while tool_iterations < max_iterations:
             if pending_tool_calls is None:
                 logger.debug(
@@ -1752,6 +1890,7 @@ async def chat_completion(
                 pending_tool_calls = response.get("tool_calls")
                 if pending_tool_calls:
                     pending_tool_calls = _with_server_ids(pending_tool_calls)
+                    pending_from_llm = True
                 conversation.append(
                     build_assistant_message_for_conversation(
                         response.get("content"), pending_tool_calls
@@ -1825,6 +1964,8 @@ async def chat_completion(
                 pending_tool_calls, body, write_tools
             )
             if awaiting:
+                if pending_from_llm:
+                    _record_pending_approvals(approval_username, cameras_key, awaiting)
                 # Pause before running write tools; the client resends the
                 # returned chain with its decisions to continue.
                 return JSONResponse(
@@ -1841,16 +1982,24 @@ async def chat_completion(
                     ).model_dump(),
                 )
 
+            effective_decisions, _invalid = _verify_and_consume_pending_approvals(
+                approval_username,
+                cameras_key,
+                pending_tool_calls,
+                write_tools,
+                body.tool_decisions,
+            )
             executed_calls, tool_results, extra_msgs = await _execute_pending_tools(
                 pending_tool_calls,
                 request,
                 allowed_cameras,
-                decisions=body.tool_decisions,
+                decisions=effective_decisions,
             )
             tool_calls.extend(executed_calls)
             conversation.extend(tool_results)
             conversation.extend(extra_msgs)
             pending_tool_calls = None
+            pending_from_llm = False
             logger.debug(
                 f"Added {len(tool_results)} tool result(s) to conversation. "
                 f"Continuing with next LLM call..."

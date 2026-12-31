@@ -5,8 +5,8 @@ import datetime
 import logging
 from functools import reduce
 from pathlib import Path
+from typing import Any
 
-import pandas as pd
 from fastapi import APIRouter, Request
 from fastapi.params import Depends
 from fastapi.responses import JSONResponse
@@ -175,7 +175,10 @@ def review(
         order_by = ReviewSegment.start_time.desc()
 
     # Apply ordering and limit
-    review_query = review_query.order_by(order_by).limit(limit).dicts().iterator()
+    effective_limit = min(limit, 5000) if limit is not None else 5000
+    review_query = (
+        review_query.order_by(order_by).limit(effective_limit).dicts().iterator()
+    )
 
     return JSONResponse(content=[r for r in review_query])
 
@@ -195,8 +198,10 @@ async def review_ids(request: Request, ids: str):
         )
 
     try:
-        reviews = list(
-            ReviewSegment.select().where(ReviewSegment.id << ids).dicts().iterator()
+        reviews = await asyncio.to_thread(
+            lambda: list(
+                ReviewSegment.select().where(ReviewSegment.id << ids).dicts().iterator()
+            )
         )
     except Exception:
         return JSONResponse(
@@ -510,9 +515,11 @@ async def set_multiple_reviewed(
 
     user_id = current_user["username"]
 
-    reviews = list(
-        ReviewSegment.select(ReviewSegment.id, ReviewSegment.camera).where(
-            ReviewSegment.id << body.ids
+    reviews = await asyncio.to_thread(
+        lambda: list(
+            ReviewSegment.select(ReviewSegment.id, ReviewSegment.camera).where(
+                ReviewSegment.id << body.ids
+            )
         )
     )
 
@@ -522,40 +529,46 @@ async def set_multiple_reviewed(
     found_ids = [r.id for r in reviews]
 
     if found_ids:
-        existing_statuses = list(
-            UserReviewStatus.select().where(
-                (UserReviewStatus.user_id == user_id)
-                & (UserReviewStatus.review_segment << found_ids)
+
+        def _apply_reviewed() -> None:
+            existing_statuses = list(
+                UserReviewStatus.select().where(
+                    (UserReviewStatus.user_id == user_id)
+                    & (UserReviewStatus.review_segment << found_ids)
+                )
             )
-        )
 
-        status_by_review = {s.review_segment_id: s for s in existing_statuses}
+            status_by_review = {s.review_segment_id: s for s in existing_statuses}
 
-        to_update = []
-        to_create = []
+            to_update = []
+            to_create = []
 
-        for review_id in found_ids:
-            if review_id in status_by_review:
-                status = status_by_review[review_id]
-                if status.has_been_reviewed != body.reviewed:
-                    status.has_been_reviewed = body.reviewed
-                    to_update.append(status)
-            else:
-                to_create.append(
-                    {
-                        "user_id": user_id,
-                        "review_segment_id": review_id,
-                        "has_been_reviewed": body.reviewed,
-                    }
+            for review_id in found_ids:
+                if review_id in status_by_review:
+                    status = status_by_review[review_id]
+                    if status.has_been_reviewed != body.reviewed:
+                        status.has_been_reviewed = body.reviewed
+                        to_update.append(status)
+                else:
+                    to_create.append(
+                        {
+                            "user_id": user_id,
+                            "review_segment_id": review_id,
+                            "has_been_reviewed": body.reviewed,
+                        }
+                    )
+
+            if to_update:
+                UserReviewStatus.bulk_update(
+                    to_update,
+                    fields=[UserReviewStatus.has_been_reviewed],
+                    batch_size=100,
                 )
 
-        if to_update:
-            UserReviewStatus.bulk_update(
-                to_update, fields=[UserReviewStatus.has_been_reviewed], batch_size=100
-            )
+            if to_create:
+                UserReviewStatus.insert_many(to_create).on_conflict_ignore().execute()
 
-        if to_create:
-            UserReviewStatus.insert_many(to_create).on_conflict_ignore().execute()
+        await asyncio.to_thread(_apply_reviewed)
 
     return JSONResponse(
         content=(
@@ -575,44 +588,53 @@ async def set_multiple_reviewed(
 )
 def delete_reviews(body: ReviewModifyMultipleBody):
     list_of_ids = body.ids
-    reviews = (
-        ReviewSegment.select(
-            ReviewSegment.camera,
-            ReviewSegment.start_time,
-            ReviewSegment.end_time,
-        )
-        .where(ReviewSegment.id << list_of_ids)
-        .dicts()
-        .iterator()
-    )
-    recording_ids = []
-
-    for review in reviews:
-        start_time = review["start_time"]
-        end_time = review["end_time"]
-        camera_name = review["camera"]
-        recordings = (
-            Recordings.select(Recordings.id, Recordings.path)
-            .where(recording_overlap(start_time, end_time))
-            .where(Recordings.camera == camera_name)
+    batch_size = 500
+    for i in range(0, len(list_of_ids), batch_size):
+        batch_ids = list_of_ids[i : i + batch_size]
+        reviews = (
+            ReviewSegment.select(
+                ReviewSegment.camera,
+                ReviewSegment.start_time,
+                ReviewSegment.end_time,
+            )
+            .where(ReviewSegment.id << batch_ids)
             .dicts()
             .iterator()
         )
+        recording_ids: list[str] = []
 
-        for recording in recordings:
-            Path(recording["path"]).unlink(missing_ok=True)
-            recording_ids.append(recording["id"])
+        for review in reviews:
+            start_time = review["start_time"]
+            end_time = review["end_time"]
+            camera_name = review["camera"]
+            recordings = (
+                Recordings.select(Recordings.id, Recordings.path)
+                .where(recording_overlap(start_time, end_time))
+                .where(Recordings.camera == camera_name)
+                .dicts()
+                .iterator()
+            )
 
-    # delete recordings and review segments
-    Recordings.delete().where(Recordings.id << recording_ids).execute()
-    ReviewSegment.delete().where(ReviewSegment.id << list_of_ids).execute()
-    UserReviewStatus.delete().where(
-        UserReviewStatus.review_segment << list_of_ids
-    ).execute()
+            for recording in recordings:
+                Path(recording["path"]).unlink(missing_ok=True)
+                recording_ids.append(recording["id"])
+
+        for j in range(0, len(recording_ids), batch_size):
+            Recordings.delete().where(
+                Recordings.id << recording_ids[j : j + batch_size]
+            ).execute()
+        ReviewSegment.delete().where(ReviewSegment.id << batch_ids).execute()
+        UserReviewStatus.delete().where(
+            UserReviewStatus.review_segment << batch_ids
+        ).execute()
 
     return JSONResponse(
         content=({"success": True, "message": "Deleted review items."}), status_code=200
     )
+
+
+_MAX_MOTION_ACTIVITY_SPAN_S = 31 * 86400
+_MAX_MOTION_ACTIVITY_BUCKETS = 50000
 
 
 @router.get(
@@ -634,6 +656,24 @@ def motion_activity(
     # get scale in seconds
     scale = params.scale
 
+    if after >= before:
+        return JSONResponse(
+            content={"success": False, "message": "after must be before before"},
+            status_code=400,
+        )
+    span = before - after
+    if (
+        span > _MAX_MOTION_ACTIVITY_SPAN_S
+        or (span / scale) > _MAX_MOTION_ACTIVITY_BUCKETS
+    ):
+        return JSONResponse(
+            content={
+                "success": False,
+                "message": "Requested motion activity window is too large for the given scale",
+            },
+            status_code=400,
+        )
+
     clauses = [(Recordings.start_time > after) & (Recordings.end_time < before)]
     clauses.append(Recordings.motion > 0)
     # sub rows duplicate the camera's motion stats, so only count main rows
@@ -650,7 +690,7 @@ def motion_activity(
 
     clauses.append(Recordings.camera << camera_list)
 
-    data: list[Recordings] = (
+    rows = (
         Recordings.select(
             Recordings.camera,
             Recordings.start_time,
@@ -658,53 +698,56 @@ def motion_activity(
         )
         .where(reduce(operator.and_, clauses))
         .order_by(Recordings.start_time.asc())
-        .dicts()
+        .tuples()
         .iterator()
     )
 
-    # resample data using pandas to get activity on scaled basis
-    df = pd.DataFrame(data, columns=["start_time", "motion", "camera"])
+    # Sparse bucket aggregation avoids materializing empty gap rows in pandas
+    buckets: dict[int, list[Any]] = {}
+    single_camera = len(camera_list) == 1
+    for cam, start_time, motion_val in rows:
+        bucket_ts = int(start_time // scale) * scale
+        val = float(motion_val)
+        entry = buckets.get(bucket_ts)
+        if entry is None:
+            buckets[bucket_ts] = [val, cam if single_camera else {cam}]
+        else:
+            if val > entry[0]:
+                entry[0] = val
+            if not single_camera:
+                entry[1].add(cam)
 
-    if df.empty:
+    if not buckets:
         logger.warning("No motion data found for the requested time range")
         return JSONResponse(content=[])
 
-    df = df.astype(dtype={"motion": "float32"})
+    sorted_ts = sorted(buckets.keys())
+    chunk_seconds = max(scale, int(60 * (60 / scale)) * scale)
+    first_ts = sorted_ts[0]
 
-    # set date as datetime index
-    df["start_time"] = pd.to_datetime(df["start_time"], unit="s")
-    df.set_index(["start_time"], inplace=True)
+    # Group non-empty buckets into hour-sized normalization chunks matching the
+    # original resample chunking (where empty buckets contributed min=0).
+    chunk_max: dict[int, float] = {}
+    for ts in sorted_ts:
+        chunk_idx = (ts - first_ts) // chunk_seconds
+        val = buckets[ts][0]
+        if val > chunk_max.get(chunk_idx, 0.0):
+            chunk_max[chunk_idx] = val
 
-    # normalize data
-    motion = df["motion"].resample(f"{scale}s").max().fillna(0.0).to_frame()
-
-    if len(camera_list) == 1:
-        cameras = df["camera"].resample(f"{scale}s").first().fillna("")
-    else:
-        cameras = df["camera"].resample(f"{scale}s").agg(lambda x: ",".join(set(x)))
-    df = motion.join(cameras)
-
-    length = df.shape[0]
-    chunk = int(60 * (60 / scale))
-
-    for i in range(0, length, chunk):
-        part = df.iloc[i : i + chunk]
-        min_val, max_val = part["motion"].min(), part["motion"].max()
-        if min_val != max_val:
-            df.iloc[i : i + chunk, 0] = (
-                part["motion"].sub(min_val).div(max_val - min_val).mul(100).fillna(0)
-            )
-        else:
-            df.iloc[i : i + chunk, 0] = 0.0
-
-    # Drop resample gap-fill buckets. The resample above emits a row for every
-    # {scale}s bucket spanning the range, and buckets with no recording get a
-    # motion of 0 (from fillna) and an empty camera (from joining an empty set).
-    df = df[df["camera"] != ""]
-
-    # change types for output
-    df.index = df.index.as_unit("s").astype(int)
-    normalized = df.reset_index().to_dict("records")
+    normalized = []
+    for ts in sorted_ts:
+        val, cam_info = buckets[ts]
+        chunk_idx = (ts - first_ts) // chunk_seconds
+        max_val = chunk_max[chunk_idx]
+        norm_motion = (val / max_val) * 100.0 if max_val > 0 else 0.0
+        cam_str = cam_info if single_camera else ",".join(cam_info)
+        normalized.append(
+            {
+                "start_time": ts,
+                "motion": norm_motion,
+                "camera": cam_str,
+            }
+        )
     return JSONResponse(content=normalized)
 
 
@@ -740,7 +783,9 @@ def get_review_from_event(
 )
 async def get_review(request: Request, review_id: str):
     try:
-        review = ReviewSegment.get(ReviewSegment.id == review_id)
+        review = await asyncio.to_thread(
+            ReviewSegment.get, ReviewSegment.id == review_id
+        )
         await require_camera_access(review.camera, request=request)
         return JSONResponse(content=model_to_dict(review))
     except DoesNotExist:
@@ -762,7 +807,9 @@ async def get_review(request: Request, review_id: str):
 )
 async def regenerate_review_description(request: Request, review_id: str):
     try:
-        review: ReviewSegment = ReviewSegment.get(ReviewSegment.id == review_id)
+        review: ReviewSegment = await asyncio.to_thread(
+            ReviewSegment.get, ReviewSegment.id == review_id
+        )
     except DoesNotExist:
         return JSONResponse(
             content={
@@ -833,7 +880,9 @@ async def set_not_reviewed(
     user_id = current_user["username"]
 
     try:
-        review: ReviewSegment = ReviewSegment.get(ReviewSegment.id == review_id)
+        review: ReviewSegment = await asyncio.to_thread(
+            ReviewSegment.get, ReviewSegment.id == review_id
+        )
     except DoesNotExist:
         return JSONResponse(
             content=(
@@ -844,15 +893,18 @@ async def set_not_reviewed(
 
     await require_camera_access(review.camera, request=request)
 
-    try:
-        user_review = UserReviewStatus.get(
-            UserReviewStatus.user_id == user_id,
-            UserReviewStatus.review_segment == review,
-        )
-        # we could update here instead of delete if we need
-        user_review.delete_instance()
-    except DoesNotExist:
-        pass  # Already effectively "not reviewed"
+    def _delete_user_review() -> None:
+        try:
+            user_review = UserReviewStatus.get(
+                UserReviewStatus.user_id == user_id,
+                UserReviewStatus.review_segment == review,
+            )
+            # we could update here instead of delete if we need
+            user_review.delete_instance()
+        except DoesNotExist:
+            pass  # Already effectively "not reviewed"
+
+    await asyncio.to_thread(_delete_user_review)
 
     return JSONResponse(
         content=({"success": True, "message": f"Set Review {review_id} as not viewed"}),

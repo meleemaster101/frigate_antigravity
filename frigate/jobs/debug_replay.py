@@ -26,7 +26,6 @@ from frigate.const import (
 )
 from frigate.jobs.export import JobStatePublisher
 from frigate.jobs.job import Job
-from frigate.jobs.manager import job_is_running, set_current_job
 from frigate.models import Export
 from frigate.types import JobStatusTypesEnum
 from frigate.util.ffmpeg import run_ffmpeg_with_progress
@@ -439,39 +438,48 @@ def start_debug_replay_job(
     Raises ValueError for an invalid source (camera missing, source has
     no usable content) and RuntimeError if a session is already active.
     """
-    if job_is_running(JOB_TYPE) or replay_manager.active:
-        raise RuntimeError("A replay session is already active")
-
     if source.source_camera not in frigate_config.cameras:
         raise ValueError(f"Camera '{source.source_camera}' not found")
 
     source.validate()
 
     replay_name = f"{REPLAY_CAMERA_PREFIX}{source.source_camera}"
-    replay_manager.mark_starting(
-        source_camera=source.source_camera,
-        replay_camera_name=replay_name,
-        start_ts=source.start_ts,
-        end_ts=source.end_ts,
-    )
-
     job = DebugReplayJob(
         source_camera=source.source_camera,
         replay_camera_name=replay_name,
         start_ts=source.start_ts,
         end_ts=source.end_ts,
     )
-    set_current_job(job)
+    from frigate.jobs.manager import clear_current_job, try_start_job
 
-    runner = DebugReplayJobRunner(
-        job=job,
-        source=source,
-        frigate_config=frigate_config,
-        config_publisher=config_publisher,
-        replay_manager=replay_manager,
-    )
-    _set_active_runner(runner)
-    runner.start()
+    if replay_manager.active or try_start_job(job) is not None:
+        raise RuntimeError("A replay session is already active")
+
+    runner_set = False
+    try:
+        replay_manager.mark_starting(
+            source_camera=source.source_camera,
+            replay_camera_name=replay_name,
+            start_ts=source.start_ts,
+            end_ts=source.end_ts,
+        )
+
+        runner = DebugReplayJobRunner(
+            job=job,
+            source=source,
+            frigate_config=frigate_config,
+            config_publisher=config_publisher,
+            replay_manager=replay_manager,
+        )
+        _set_active_runner(runner)
+        runner_set = True
+        runner.start()
+    except Exception:
+        if runner_set:
+            _set_active_runner(None)
+        replay_manager.clear_session()
+        clear_current_job(JOB_TYPE, job.id)
+        raise
 
     return job.id
 

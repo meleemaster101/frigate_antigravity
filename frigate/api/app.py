@@ -14,7 +14,7 @@ from typing import Any
 
 import aiofiles
 import ruamel.yaml
-from fastapi import APIRouter, Body, Path, Request, Response
+from fastapi import APIRouter, Body, Path, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.params import Depends
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
@@ -220,7 +220,14 @@ async def genai_probe(request: Request, body: GenAIProbeBody):
         saved_cfg = (
             request.app.frigate_config.genai.get(body.name) if body.name else None
         )
-        api_key = saved_cfg.api_key if saved_cfg else None
+        if (
+            saved_cfg is not None
+            and body.provider == saved_cfg.provider
+            and (body.base_url or "") == (saved_cfg.base_url or "")
+        ):
+            api_key = saved_cfg.api_key
+        else:
+            api_key = None
 
     # The OpenAI-compatible SDKs accept "timeout" as a constructor kwarg via
     # provider_options; other plugins use GenAIClient.timeout passed below.
@@ -309,6 +316,29 @@ def config(
         for name, camera in config["cameras"].items()
         if name in allowed_set
     }
+
+    if not full_camera_access:
+        auth_cfg = config.get("auth")
+        if isinstance(auth_cfg, dict) and isinstance(auth_cfg.get("roles"), dict):
+            auth_cfg["roles"] = {
+                role_name: [cam for cam in cams if cam in allowed_set]
+                for role_name, cams in auth_cfg["roles"].items()
+                if isinstance(cams, list)
+            }
+        camera_groups = config.get("camera_groups")
+        if isinstance(camera_groups, dict):
+            filtered_groups = {}
+            for group_name, group_cfg in camera_groups.items():
+                if not isinstance(group_cfg, dict):
+                    continue
+                group_cams = [
+                    cam for cam in group_cfg.get("cameras", []) if cam in allowed_set
+                ]
+                if group_cams:
+                    group_copy = dict(group_cfg)
+                    group_copy["cameras"] = group_cams
+                    filtered_groups[group_name] = group_copy
+            config["camera_groups"] = filtered_groups
 
     is_admin = request.headers.get("remote-role") == "admin"
 
@@ -765,31 +795,43 @@ def config_save(save_option: str, body: Any = Body(media_type="text/plain")):
         )
 
     config_file = find_config_file()
+    lock = FileLock(f"{config_file}.lock", timeout=10)
 
     try:
-        with open(config_file) as f:
-            old_raw_config = f.read()
-    except OSError:
-        old_raw_config = ""
+        with lock:
+            try:
+                with open(config_file) as f:
+                    old_raw_config = f.read()
+            except OSError:
+                old_raw_config = ""
 
-    restricted_response = _restricted_go2rtc_response(old_raw_config, new_config)
-    if restricted_response is not None:
-        return restricted_response
+            restricted_response = _restricted_go2rtc_response(
+                old_raw_config, new_config
+            )
+            if restricted_response is not None:
+                return restricted_response
 
-    # Save the config to file
-    try:
-        with open(config_file, "w") as f:
-            f.write(new_config)
-            f.close()
-    except Exception:
+            # Save the config to file
+            try:
+                with open(config_file, "w") as f:
+                    f.write(new_config)
+            except Exception:
+                return JSONResponse(
+                    content=(
+                        {
+                            "success": False,
+                            "message": "Could not write config file, be sure that Frigate has write permission on the config file.",
+                        }
+                    ),
+                    status_code=400,
+                )
+    except Timeout:
         return JSONResponse(
-            content=(
-                {
-                    "success": False,
-                    "message": "Could not write config file, be sure that Frigate has write permission on the config file.",
-                }
-            ),
-            status_code=400,
+            content={
+                "success": False,
+                "message": "Config file is busy; please retry.",
+            },
+            status_code=409,
         )
 
     if save_option == "restart":
@@ -1393,6 +1435,7 @@ def nvinfo():
     dependencies=[Depends(require_role(["admin"]))],
 )
 async def logs(
+    request: Request,
     service: str = Path(json_schema_extra={"enum": ["frigate", "nginx", "go2rtc"]}),
     download: str | None = None,
     stream: bool | None = False,
@@ -1423,12 +1466,16 @@ async def logs(
             async with aiofiles.open(file_path) as file:
                 await file.seek(0, 2)
                 while True:
+                    if await request.is_disconnected():
+                        break
                     line = await file.readline()
                     if line:
                         buffer += line
                         # Process logs only when there are enough lines in the buffer
                         if "\n" in buffer:
-                            _, processed_lines = process_logs(buffer, service)
+                            _, processed_lines = await asyncio.to_thread(
+                                process_logs, buffer, service
+                            )
                             buffer = ""
                             for processed_line in processed_lines:
                                 yield f"{processed_line}\n"
@@ -1466,7 +1513,9 @@ async def logs(
         async with aiofiles.open(service_location) as file:
             contents = await file.read()
 
-        total_lines, log_lines = process_logs(contents, service, start, end)
+        total_lines, log_lines = await asyncio.to_thread(
+            process_logs, contents, service, start, end
+        )
         return JSONResponse(
             content={"totalLines": total_lines, "lines": log_lines},
             status_code=200,
@@ -1819,7 +1868,7 @@ def get_recognized_license_plates(
 @router.get("/timeline", dependencies=[Depends(allow_any_authenticated())])
 def timeline(
     camera: str = "all",
-    limit: int = 100,
+    limit: int = Query(100, ge=1, le=5000),
     source_id: str | None = None,
     allowed_cameras: list[str] = Depends(get_allowed_cameras_for_filter),
 ):
@@ -1939,7 +1988,10 @@ def hourly_timeline(
         if hour not in hours:
             hours[hour] = [t]
         else:
-            hours[hour].insert(0, t)
+            hours[hour].append(t)
+
+    for entries in hours.values():
+        entries.reverse()
 
     return JSONResponse(
         content={

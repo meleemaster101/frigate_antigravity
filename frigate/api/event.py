@@ -13,7 +13,8 @@ from pathlib import Path
 from urllib.parse import unquote
 
 import numpy as np
-from fastapi import APIRouter, Request
+import regex
+from fastapi import APIRouter, Query, Request
 from fastapi.params import Depends
 from fastapi.responses import JSONResponse
 from peewee import DoesNotExist, fn, operator
@@ -90,6 +91,57 @@ def _build_attribute_filter_clause(attributes: str):
         return None
 
     return reduce(operator.or_, attribute_clauses)
+
+
+MAX_PLATE_PATTERNS = 10
+MAX_PLATE_PATTERN_LENGTH = 128
+
+
+def _build_recognized_license_plate_clause(recognized_license_plate: str):
+    """Build a Peewee clause for recognized_license_plate filtering.
+
+    Returns (clause, error_message). Caps pattern count/length and validates
+    regex syntax before querying SQLite.
+    """
+    filtered_plates = recognized_license_plate.split(",")
+    if len(filtered_plates) > MAX_PLATE_PATTERNS:
+        return (
+            None,
+            f"Too many license plate filters (max {MAX_PLATE_PATTERNS}).",
+        )
+
+    clauses_for_plates = []
+    if "None" in filtered_plates:
+        filtered_plates.remove("None")
+        clauses_for_plates.append(Event.data["recognized_license_plate"].is_null())
+
+    normal_plates = []
+    for plate in filtered_plates:
+        if len(plate) > MAX_PLATE_PATTERN_LENGTH:
+            return (
+                None,
+                f"License plate filter exceeds max length ({MAX_PLATE_PATTERN_LENGTH}).",
+            )
+        if plate.startswith("^") or any(ch in plate for ch in ".[]?+*"):
+            try:
+                regex.compile(plate)
+            except regex.error:
+                return None, f"Invalid license plate regex pattern: {plate}"
+            clauses_for_plates.append(
+                Event.data["recognized_license_plate"].cast("text").regexp(plate)
+            )
+        else:
+            normal_plates.append(plate)
+
+    if normal_plates:
+        clauses_for_plates.append(
+            Event.data["recognized_license_plate"].cast("text").in_(normal_plates)
+        )
+
+    if not clauses_for_plates:
+        return None, None
+
+    return reduce(operator.or_, clauses_for_plates), None
 
 
 @router.get(
@@ -221,32 +273,17 @@ def events(
             clauses.append(attribute_clause)
 
     if recognized_license_plate != "all":
-        filtered_recognized_license_plates = recognized_license_plate.split(",")
-
-        clauses_for_plates = []
-
-        if "None" in filtered_recognized_license_plates:
-            filtered_recognized_license_plates.remove("None")
-            clauses_for_plates.append(Event.data["recognized_license_plate"].is_null())
-
-        # regex vs exact matching
-        normal_plates = []
-        for plate in filtered_recognized_license_plates:
-            if plate.startswith("^") or any(ch in plate for ch in ".[]?+*"):
-                clauses_for_plates.append(
-                    Event.data["recognized_license_plate"].cast("text").regexp(plate)
-                )
-            else:
-                normal_plates.append(plate)
-
-        # if there are any plain string plates, match them with IN
-        if normal_plates:
-            clauses_for_plates.append(
-                Event.data["recognized_license_plate"].cast("text").in_(normal_plates)
+        (
+            recognized_license_plate_clause,
+            plate_error,
+        ) = _build_recognized_license_plate_clause(recognized_license_plate)
+        if plate_error is not None:
+            return JSONResponse(
+                content={"success": False, "message": plate_error},
+                status_code=400,
             )
-
-        recognized_license_plate_clause = reduce(operator.or_, clauses_for_plates)
-        clauses.append(recognized_license_plate_clause)
+        if recognized_license_plate_clause is not None:
+            clauses.append(recognized_license_plate_clause)
 
     if zones != "all":
         # use matching so events with multiple zones
@@ -384,20 +421,21 @@ def events(
     """,
 )
 def events_explore(
-    limit: int = 10,
+    limit: int = Query(10, ge=1, le=500),
     allowed_cameras: list[str] = Depends(get_allowed_cameras_for_filter),
 ):
     if not allowed_cameras:
         return JSONResponse(content=[])
 
-    distinct_labels = (
-        Event.select(Event.label)
+    count_rows = (
+        Event.select(Event.label, fn.COUNT(Event.id).alias("cnt"))
         .where(Event.camera << allowed_cameras)
-        .distinct()
-        .order_by(Event.label)
+        .group_by(Event.label)
+        .tuples()
     )
-
-    label_counts = {}
+    label_counts = {label: cnt for label, cnt in count_rows}
+    if not label_counts:
+        return JSONResponse(content=[])
 
     explore_columns = (
         Event.id,
@@ -416,68 +454,60 @@ def events_explore(
         Event.data,
     )
 
-    def event_generator():
-        for label_obj in distinct_labels.iterator():
-            label = label_obj.label
-
-            # get most recent events for this label
-            label_events = (
-                Event.select(*explore_columns)
-                .where((Event.label == label) & (Event.camera << allowed_cameras))
-                .order_by(Event.start_time.desc())
-                .limit(limit)
-                .iterator()
+    ranked = (
+        Event.select(
+            Event.id,
+            fn.ROW_NUMBER()
+            .over(
+                partition_by=[Event.label],
+                order_by=[Event.start_time.desc()],
             )
+            .alias("rn"),
+        )
+        .where(Event.camera << allowed_cameras)
+        .alias("ranked")
+    )
+    top_ids = Event.select(ranked.c.id).from_(ranked).where(ranked.c.rn <= limit)
+    explore_events = (
+        Event.select(*explore_columns).where(Event.id.in_(top_ids)).iterator()
+    )
 
-            # count total events for this label
-            label_counts[label] = (
-                Event.select()
-                .where((Event.label == label) & (Event.camera << allowed_cameras))
-                .count()
-            )
+    allowed_data_keys = {
+        "type",
+        "score",
+        "top_score",
+        "description",
+        "sub_label_score",
+        "average_estimated_speed",
+        "velocity_angle",
+        "path_data",
+        "recognized_license_plate",
+        "recognized_license_plate_score",
+    }
 
-            yield from label_events
-
-    def process_events():
-        for event in event_generator():
-            processed_event = {
-                "id": event.id,
-                "camera": event.camera,
-                "label": event.label,
-                "zones": event.zones,
-                "start_time": event.start_time,
-                "end_time": event.end_time,
-                "has_clip": event.has_clip,
-                "has_snapshot": event.has_snapshot,
-                "plus_id": event.plus_id,
-                "sub_label": event.sub_label,
-                "top_score": event.top_score,
-                "false_positive": event.false_positive,
-                "box": event.box,
-                "data": {
-                    k: v
-                    for k, v in event.data.items()
-                    if k
-                    in [
-                        "type",
-                        "score",
-                        "top_score",
-                        "description",
-                        "sub_label_score",
-                        "average_estimated_speed",
-                        "velocity_angle",
-                        "path_data",
-                        "recognized_license_plate",
-                        "recognized_license_plate_score",
-                    ]
-                },
-                "event_count": label_counts[event.label],
-            }
-            yield processed_event
-
-    # convert iterator to list and sort
-    processed_events = sorted(
-        process_events(),
+    processed_events = [
+        {
+            "id": event.id,
+            "camera": event.camera,
+            "label": event.label,
+            "zones": event.zones,
+            "start_time": event.start_time,
+            "end_time": event.end_time,
+            "has_clip": event.has_clip,
+            "has_snapshot": event.has_snapshot,
+            "plus_id": event.plus_id,
+            "sub_label": event.sub_label,
+            "top_score": event.top_score,
+            "false_positive": event.false_positive,
+            "box": event.box,
+            "data": {
+                k: v for k, v in (event.data or {}).items() if k in allowed_data_keys
+            },
+            "event_count": label_counts[event.label],
+        }
+        for event in explore_events
+    ]
+    processed_events.sort(
         key=lambda x: (x["event_count"], x["start_time"]),
         reverse=True,
     )
@@ -504,7 +534,9 @@ async def event_ids(ids: str, request: Request):
         )
 
     try:
-        events = list(Event.select().where(Event.id << ids).dicts().iterator())
+        events = await asyncio.to_thread(
+            lambda: list(Event.select().where(Event.id << ids).dicts().iterator())
+        )
     except Exception:
         return JSONResponse(
             content=({"success": False, "message": "Events not found"}), status_code=400
@@ -657,32 +689,17 @@ def events_search(
         event_filters.append(reduce(operator.or_, zone_clauses))
 
     if recognized_license_plate != "all":
-        filtered_recognized_license_plates = recognized_license_plate.split(",")
-
-        clauses_for_plates = []
-
-        if "None" in filtered_recognized_license_plates:
-            filtered_recognized_license_plates.remove("None")
-            clauses_for_plates.append(Event.data["recognized_license_plate"].is_null())
-
-        # regex vs exact matching
-        normal_plates = []
-        for plate in filtered_recognized_license_plates:
-            if plate.startswith("^") or any(ch in plate for ch in ".[]?+*"):
-                clauses_for_plates.append(
-                    Event.data["recognized_license_plate"].cast("text").regexp(plate)
-                )
-            else:
-                normal_plates.append(plate)
-
-        # if there are any plain string plates, match them with IN
-        if normal_plates:
-            clauses_for_plates.append(
-                Event.data["recognized_license_plate"].cast("text").in_(normal_plates)
+        (
+            recognized_license_plate_clause,
+            plate_error,
+        ) = _build_recognized_license_plate_clause(recognized_license_plate)
+        if plate_error is not None:
+            return JSONResponse(
+                content={"success": False, "message": plate_error},
+                status_code=400,
             )
-
-        recognized_license_plate_clause = reduce(operator.or_, clauses_for_plates)
-        event_filters.append(recognized_license_plate_clause)
+        if recognized_license_plate_clause is not None:
+            event_filters.append(recognized_license_plate_clause)
 
     if after:
         event_filters.append(Event.start_time > after)
@@ -1008,7 +1025,7 @@ def events_summary(
 )
 async def event(event_id: str, request: Request):
     try:
-        event = Event.get(Event.id == event_id)
+        event = await asyncio.to_thread(Event.get, Event.id == event_id)
         await require_camera_access(event.camera, request=request)
         return model_to_dict(event)
     except DoesNotExist:
@@ -1629,32 +1646,34 @@ def generate_description_embedding(
 
 async def delete_single_event(event_id: str, request: Request) -> dict:
     try:
-        event = Event.get(Event.id == event_id)
+        event = await asyncio.to_thread(Event.get, Event.id == event_id)
         await require_camera_access(event.camera, request=request)
     except DoesNotExist:
         return {"success": False, "message": f"Event {event_id} not found"}
 
-    media_name = f"{event.camera}-{event.id}"
-    if event.has_snapshot:
-        snapshot_paths = [
-            Path(f"{os.path.join(CLIPS_DIR, media_name)}.jpg"),
-            Path(f"{os.path.join(CLIPS_DIR, media_name)}-clean.png"),
-            Path(f"{os.path.join(CLIPS_DIR, media_name)}-clean.webp"),
-        ]
-        for media in snapshot_paths:
-            media.unlink(missing_ok=True)
+    def _delete_event_sync() -> None:
+        media_name = f"{event.camera}-{event.id}"
+        if event.has_snapshot:
+            snapshot_paths = [
+                Path(f"{os.path.join(CLIPS_DIR, media_name)}.jpg"),
+                Path(f"{os.path.join(CLIPS_DIR, media_name)}-clean.png"),
+                Path(f"{os.path.join(CLIPS_DIR, media_name)}-clean.webp"),
+            ]
+            for media in snapshot_paths:
+                media.unlink(missing_ok=True)
 
-    event.delete_instance()
-    Timeline.delete().where(Timeline.source_id == event_id).execute()
+        event.delete_instance()
+        Timeline.delete().where(Timeline.source_id == event_id).execute()
 
-    # embeddings are always cleaned up, even when semantic search is disabled,
-    # so that they don't outlive their events
-    context: EmbeddingsContext | None = request.app.embeddings
+        # embeddings are always cleaned up, even when semantic search is disabled,
+        # so that they don't outlive their events
+        context: EmbeddingsContext | None = request.app.embeddings
 
-    if context is not None:
-        context.db.delete_embeddings_thumbnail(event_ids=[event_id])
-        context.db.delete_embeddings_description(event_ids=[event_id])
+        if context is not None:
+            context.db.delete_embeddings_thumbnail(event_ids=[event_id])
+            context.db.delete_embeddings_description(event_ids=[event_id])
 
+    await asyncio.to_thread(_delete_event_sync)
     return {"success": True, "message": f"Event {event_id} deleted"}
 
 

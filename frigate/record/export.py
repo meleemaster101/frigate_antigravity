@@ -189,6 +189,68 @@ def _base_flag(token: str) -> str:
     return token.lower().split(":", 1)[0]
 
 
+_MAX_FILTER_DIMENSION = 4096
+_MAX_FILTER_FPS = 120.0
+_MAX_THREADS = 8
+
+
+def _parse_bounded_float(raw: str, min_val: float, max_val: float) -> bool:
+    try:
+        val = float(raw)
+    except ValueError:
+        return False
+    return min_val <= val <= max_val
+
+
+def _validate_numeric_arg(base: str, token: str, value: str) -> tuple[bool, str]:
+    if base == "-threads":
+        if not value.isdigit() or not (1 <= int(value) <= _MAX_THREADS):
+            return (
+                False,
+                f"Value for {token} must be an integer between 1 and {_MAX_THREADS}",
+            )
+    elif base == "-r":
+        if not _parse_bounded_float(value, 0.1, _MAX_FILTER_FPS):
+            return False, f"Value for {token} must be between 0.1 and {_MAX_FILTER_FPS}"
+    elif base in ("-crf", "-qp", "-q", "-qscale"):
+        if not _parse_bounded_float(value, 0.0, 63.0):
+            return False, f"Value for {token} must be between 0 and 63"
+    return True, ""
+
+
+def _validate_filter_params(name: str, args_str: str) -> tuple[bool, str]:
+    if not args_str:
+        return True, ""
+    if name in ("scale", "pad", "crop"):
+        parts = [p.strip() for p in args_str.split(":")]
+        for part in parts[:2]:
+            raw = part.split("=", 1)[-1].strip()
+            if re.fullmatch(r"-?[0-9]+", raw):
+                dim = int(raw)
+                if dim < -2 or dim == 0 or dim > _MAX_FILTER_DIMENSION:
+                    return (
+                        False,
+                        f"Filter {name} dimension out of range (1..{_MAX_FILTER_DIMENSION}): {raw}",
+                    )
+            elif any(int(m) > _MAX_FILTER_DIMENSION for m in re.findall(r"\d+", raw)):
+                return (
+                    False,
+                    f"Filter {name} numeric constant out of range (max {_MAX_FILTER_DIMENSION})",
+                )
+    elif name == "fps":
+        raw = args_str.split(":", 1)[0].split("=", 1)[-1].strip()
+        if not _parse_bounded_float(raw, 0.01, _MAX_FILTER_FPS):
+            return False, f"Filter fps out of range (0.01..{_MAX_FILTER_FPS}): {raw}"
+    elif name == "setpts":
+        match = SETPTS_FACTOR_RE.fullmatch(f"setpts={args_str.strip()}")
+        if match and not _parse_bounded_float(match.group(1), 0.01, 100.0):
+            return (
+                False,
+                f"Filter setpts factor out of range (0.01..100): {match.group(1)}",
+            )
+    return True, ""
+
+
 def _validate_filtergraph(value: str) -> tuple[bool, str]:
     """Validate a filtergraph value, allowing only filters in _SAFE_FILTERS."""
     # None of the safe filters need any of these
@@ -207,9 +269,13 @@ def _validate_filtergraph(value: str) -> tuple[bool, str]:
         if not spec:
             continue
 
-        name = spec.split("=", 1)[0].strip().lower()
+        name, _, args_str = spec.partition("=")
+        name = name.strip().lower()
         if name not in _SAFE_FILTERS:
             return False, f"Filter not allowed in custom ffmpeg arguments: {name}"
+        valid, message = _validate_filter_params(name, args_str)
+        if not valid:
+            return False, message
 
     return True, ""
 
@@ -254,8 +320,12 @@ def validate_ffmpeg_args(args: str) -> tuple[bool, str]:
             valid, message = _validate_filtergraph(value)
             if not valid:
                 return False, message
-        elif not _SAFE_VALUE_RE.match(value):
-            return False, f"Invalid value for {token}: {value}"
+        else:
+            if not _SAFE_VALUE_RE.match(value):
+                return False, f"Invalid value for {token}: {value}"
+            valid, message = _validate_numeric_arg(base, token, value)
+            if not valid:
+                return False, message
 
         i += 2
 

@@ -386,6 +386,7 @@ def recordings(
             Recordings.start_time <= before,
         )
         .order_by(Recordings.start_time)
+        .limit(10000)
         .dicts()
         .iterator()
     )
@@ -560,9 +561,10 @@ def delete_recordings(
         .iterator()
     )
 
-    recording_ids = []
+    recording_ids: list[str] = []
     deleted_count = 0
     error_count = 0
+    max_deletes = 500
 
     for recording in recordings_to_delete:
         recording_ids.append(recording["id"])
@@ -574,14 +576,12 @@ def delete_recordings(
             logger.error(f"Failed to delete recording file {recording['path']}: {e}")
             error_count += 1
 
-    if recording_ids:
-        max_deletes = 100000
-        recording_ids_list = list(recording_ids)
+        if len(recording_ids) >= max_deletes:
+            Recordings.delete().where(Recordings.id << recording_ids).execute()
+            recording_ids.clear()
 
-        for i in range(0, len(recording_ids_list), max_deletes):
-            Recordings.delete().where(
-                Recordings.id << recording_ids_list[i : i + max_deletes]
-            ).execute()
+    if recording_ids:
+        Recordings.delete().where(Recordings.id << recording_ids).execute()
 
     message = f"Successfully deleted {deleted_count} recording(s)."
 

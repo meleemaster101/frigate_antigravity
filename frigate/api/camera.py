@@ -792,10 +792,16 @@ def _extract_fps(r_frame_rate: str) -> float | None:
         return None
 
 
-def _build_digest_transport(username: str, password: str) -> AsyncTransport:
+def _build_digest_transport(
+    username: str,
+    password: str,
+    clients: list[httpx.AsyncClient] | None = None,
+) -> AsyncTransport:
     """Build a zeep transport backed by an httpx client using HTTP digest auth."""
     auth = httpx.DigestAuth(username, password)
     client = httpx.AsyncClient(auth=auth, timeout=10.0)
+    if clients is not None:
+        clients.append(client)
     return AsyncTransport(client=client)
 
 
@@ -806,6 +812,7 @@ async def _connect_onvif_camera(
     password: str,
     wsdl_base: str | None,
     auth_type: str,
+    clients: list[httpx.AsyncClient] | None = None,
 ) -> ONVIFCamera:
     """Connect to an ONVIF device, trying both WS-Security password encodings.
 
@@ -842,7 +849,11 @@ async def _connect_onvif_camera(
             continue
 
         if auth_type == "digest" and username and password:
-            transport = _build_digest_transport(username, password)
+            transport = (
+                _build_digest_transport(username, password)
+                if clients is None
+                else _build_digest_transport(username, password, clients=clients)
+            )
             for service in ("devicemgmt", "media", "ptz"):
                 if hasattr(onvif_camera, service):
                     getattr(onvif_camera, service).zeep_client.transport = transport
@@ -968,6 +979,7 @@ async def onvif_probe(
         )
 
     onvif_camera = None
+    digest_clients: list[httpx.AsyncClient] = []
 
     try:
         logger.debug(f"Probing ONVIF device at {host}:{port} with {auth_type} auth")
@@ -981,7 +993,13 @@ async def onvif_probe(
             wsdl_base = None
 
         onvif_camera = await _connect_onvif_camera(
-            host, port, username, password, wsdl_base, auth_type
+            host,
+            port,
+            username,
+            password,
+            wsdl_base,
+            auth_type,
+            clients=digest_clients,
         )
 
         # Get device information
@@ -996,7 +1014,7 @@ async def onvif_probe(
             # Update transport for device service if digest auth
             if auth_type == "digest" and username and password:
                 device_service.zeep_client.transport = _build_digest_transport(
-                    username, password
+                    username, password, clients=digest_clients
                 )
 
             device_info_resp = await device_service.GetDeviceInformation()
@@ -1036,7 +1054,7 @@ async def onvif_probe(
             # Update transport for media service if digest auth
             if auth_type == "digest" and username and password:
                 media_service.zeep_client.transport = _build_digest_transport(
-                    username, password
+                    username, password, clients=digest_clients
                 )
 
             profiles = await media_service.GetProfiles()
@@ -1071,7 +1089,7 @@ async def onvif_probe(
             # Update transport for PTZ service if digest auth
             if auth_type == "digest" and username and password:
                 ptz_service.zeep_client.transport = _build_digest_transport(
-                    username, password
+                    username, password, clients=digest_clients
                 )
 
             # Check if PTZ service is available
@@ -1236,7 +1254,7 @@ async def onvif_probe(
             # Update transport for media service if digest auth
             if auth_type == "digest" and username and password:
                 media_service.zeep_client.transport = _build_digest_transport(
-                    username, password
+                    username, password, clients=digest_clients
                 )
 
             if profiles_count and media_service:
@@ -1363,8 +1381,11 @@ async def onvif_probe(
 
                 for test_uri in to_test:
                     try:
-                        probe = ffprobe_stream(
-                            request.app.frigate_config.ffmpeg, test_uri, detailed=False
+                        probe = await asyncio.to_thread(
+                            ffprobe_stream,
+                            request.app.frigate_config.ffmpeg,
+                            test_uri,
+                            detailed=False,
                         )
                         ok = probe is not None and getattr(probe, "returncode", 1) == 0
                         tested_candidates.append(
@@ -1413,6 +1434,11 @@ async def onvif_probe(
         )
 
     finally:
+        for client in digest_clients:
+            try:
+                await client.aclose()
+            except Exception as e:
+                logger.debug(f"Error closing ONVIF digest client: {e}")
         # Best-effort cleanup of ONVIF camera client session
         if onvif_camera is not None:
             try:

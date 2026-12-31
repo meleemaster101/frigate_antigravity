@@ -7,6 +7,7 @@ import math
 import os
 import subprocess as sp
 import tempfile
+import threading
 import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -91,6 +92,68 @@ CLIP_STDERR_LOG_BYTES = 8192
 # how long a drained clip download waits for ffmpeg to exit on its own
 CLIP_FFMPEG_EXIT_TIMEOUT = 10
 
+_PREVIEW_FFMPEG_SEMAPHORE = asyncio.Semaphore(4)
+_PREVIEW_CACHE_MAX_AGE_SECONDS = 600
+_PREVIEW_CACHE_MAX_FILES = 50
+_PREVIEW_CACHE_MAX_BYTES = 100 * 1024 * 1024
+
+_MAX_MJPEG_STREAMS = 16
+_active_mjpeg_streams = 0
+_mjpeg_streams_lock = threading.Lock()
+
+
+def _cleanup_preview_cache(cache_dir: str | None = None) -> None:
+    """Prune stale or oversized preview_*.mp4 files from CACHE_DIR."""
+    target_dir = cache_dir or CACHE_DIR
+    now = time.time()
+    entries: list[tuple[float, int, str]] = []
+    try:
+        with os.scandir(target_dir) as it:
+            for entry in it:
+                if (
+                    entry.name.startswith("preview_")
+                    and entry.name.endswith(".mp4")
+                    and entry.is_file(follow_symlinks=False)
+                ):
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if (now - st.st_mtime) > _PREVIEW_CACHE_MAX_AGE_SECONDS:
+                        try:
+                            os.unlink(entry.path)
+                        except OSError:
+                            pass
+                    else:
+                        entries.append((st.st_mtime, st.st_size, entry.path))
+    except OSError:
+        return
+
+    entries.sort(key=lambda item: item[0])
+    total_bytes = sum(item[1] for item in entries)
+    while (
+        len(entries) > _PREVIEW_CACHE_MAX_FILES
+        or total_bytes > _PREVIEW_CACHE_MAX_BYTES
+    ):
+        _mtime, size, path = entries.pop(0)
+        try:
+            os.unlink(path)
+            total_bytes -= size
+        except OSError:
+            pass
+
+
+def _validate_preview_range(
+    start_ts: float, end_ts: float, *, allow_inf_end: bool = False
+) -> bool:
+    if not math.isfinite(start_ts):
+        return False
+    if allow_inf_end and end_ts == math.inf:
+        return True
+    if not math.isfinite(end_ts):
+        return False
+    return 0 < (end_ts - start_ts) <= 3600
+
 
 class VodStreamPreference(str, Enum):
     """Stream pin for the path-segment VOD route.
@@ -137,6 +200,7 @@ async def mjpeg_feed(
     camera_name: str,
     params: MediaMjpegFeedQueryParams = Depends(),
 ):
+    global _active_mjpeg_streams
     draw_options = {
         "bounding_boxes": params.bbox,
         "timestamp": params.timestamp,
@@ -145,23 +209,41 @@ async def mjpeg_feed(
         "motion_boxes": params.motion,
         "regions": params.regions,
     }
-    if camera_name in request.app.frigate_config.cameras:
-        # return a multipart response
-        return StreamingResponse(
-            imagestream(
+    if camera_name not in request.app.frigate_config.cameras:
+        return JSONResponse(
+            content={"success": False, "message": "Camera not found"},
+            status_code=404,
+        )
+
+    with _mjpeg_streams_lock:
+        if _active_mjpeg_streams >= _MAX_MJPEG_STREAMS:
+            return JSONResponse(
+                content={
+                    "success": False,
+                    "message": "Too many active MJPEG streams",
+                },
+                status_code=429,
+            )
+        _active_mjpeg_streams += 1
+
+    def _guarded_stream():
+        global _active_mjpeg_streams
+        try:
+            yield from imagestream(
                 request.app.detected_frames_processor,
                 camera_name,
                 params.fps,
                 params.height,
                 draw_options,
-            ),
-            media_type="multipart/x-mixed-replace;boundary=frame",
-        )
-    else:
-        return JSONResponse(
-            content={"success": False, "message": "Camera not found"},
-            status_code=404,
-        )
+            )
+        finally:
+            with _mjpeg_streams_lock:
+                _active_mjpeg_streams = max(0, _active_mjpeg_streams - 1)
+
+    return StreamingResponse(
+        _guarded_stream(),
+        media_type="multipart/x-mixed-replace;boundary=frame",
+    )
 
 
 def imagestream(
@@ -748,7 +830,9 @@ async def _vod_response(
     # rows contradicting their stream's audio composition are
     # truncated-shutdown glitches
     spans = build_spans(
-        null_audio_glitches(resolve_coverage(camera_name, start_ts, end_ts)),
+        null_audio_glitches(
+            await asyncio.to_thread(resolve_coverage, camera_name, start_ts, end_ts)
+        ),
         stream_preference,
     )
     needs_audio = sequence_needs_audio(spans)
@@ -877,6 +961,19 @@ async def vod_ts(
     end_ts: float,
     force_discontinuity: bool = False,
 ):
+    if (
+        not math.isfinite(start_ts)
+        or not math.isfinite(end_ts)
+        or end_ts <= start_ts
+        or (end_ts - start_ts) > 7 * 24 * 3600
+    ):
+        return JSONResponse(
+            content={
+                "success": False,
+                "message": "Invalid VOD time range (max 7 days).",
+            },
+            status_code=400,
+        )
     return await _vod_response(
         camera_name, start_ts, end_ts, force_discontinuity=force_discontinuity
     )
@@ -924,10 +1021,15 @@ async def vod_hour(
 async def vod_event(
     request: Request,
     event_id: str,
-    padding: int = Query(0, ge=0, description="Padding to apply to the vod."),
+    padding: int = Query(
+        0,
+        ge=0,
+        le=MAX_CLIP_PADDING_SECONDS,
+        description="Padding to apply to the vod.",
+    ),
 ):
     try:
-        event: Event = Event.get(Event.id == event_id)
+        event: Event = await asyncio.to_thread(Event.get, Event.id == event_id)
     except DoesNotExist:
         logger.error(f"Event not found: {event_id}")
         return JSONResponse(
@@ -953,7 +1055,9 @@ async def vod_event(
         and isinstance(vod_response, JSONResponse)
         and vod_response.status_code == 404
     ):
-        Event.update(has_clip=False).where(Event.id == event_id).execute()
+        await asyncio.to_thread(
+            lambda: Event.update(has_clip=False).where(Event.id == event_id).execute()
+        )
 
     return vod_response
 
@@ -1410,55 +1514,61 @@ async def event_snapshot_clean(request: Request, event_id: str, download: bool =
             content={"success": False, "message": "Event not found"}, status_code=404
         )
     if webp_bytes is None:
-        try:
-            image_path, is_clean_snapshot = get_event_snapshot_path(
-                event, clean_only=True
-            )
-            if not is_clean_snapshot or image_path is None:
-                return JSONResponse(
+
+        def _load_clean_webp() -> tuple[bytes | None, JSONResponse | None]:
+            try:
+                image_path, is_clean_snapshot = get_event_snapshot_path(
+                    event, clean_only=True
+                )
+                if not is_clean_snapshot or image_path is None:
+                    return None, JSONResponse(
+                        content={
+                            "success": False,
+                            "message": "Clean snapshot not available",
+                        },
+                        status_code=404,
+                    )
+
+                if image_path.endswith(".webp"):
+                    with open(image_path, "rb") as image_file:
+                        return image_file.read(), None
+                else:
+                    image = load_event_snapshot_image(event, clean_only=True)[0]
+                    if image is None:
+                        return None, JSONResponse(
+                            content={
+                                "success": False,
+                                "message": "Unable to load clean snapshot for event",
+                            },
+                            status_code=400,
+                        )
+
+                    ret, webp_data = cv2.imencode(
+                        ".webp", image, get_image_quality_params("webp", None)
+                    )
+                    if not ret:
+                        return None, JSONResponse(
+                            content={
+                                "success": False,
+                                "message": "Unable to convert snapshot to webp",
+                            },
+                            status_code=400,
+                        )
+
+                    return webp_data.tobytes(), None
+            except Exception:
+                logger.error(f"Unable to load clean snapshot for event: {event.id}")
+                return None, JSONResponse(
                     content={
                         "success": False,
-                        "message": "Clean snapshot not available",
+                        "message": "Unable to load clean snapshot for event",
                     },
-                    status_code=404,
+                    status_code=400,
                 )
 
-            if image_path.endswith(".webp"):
-                with open(image_path, "rb") as image_file:
-                    webp_bytes = image_file.read()
-            else:
-                image = load_event_snapshot_image(event, clean_only=True)[0]
-                if image is None:
-                    return JSONResponse(
-                        content={
-                            "success": False,
-                            "message": "Unable to load clean snapshot for event",
-                        },
-                        status_code=400,
-                    )
-
-                ret, webp_data = cv2.imencode(
-                    ".webp", image, get_image_quality_params("webp", None)
-                )
-                if not ret:
-                    return JSONResponse(
-                        content={
-                            "success": False,
-                            "message": "Unable to convert snapshot to webp",
-                        },
-                        status_code=400,
-                    )
-
-                webp_bytes = webp_data.tobytes()
-        except Exception:
-            logger.error(f"Unable to load clean snapshot for event: {event.id}")
-            return JSONResponse(
-                content={
-                    "success": False,
-                    "message": "Unable to load clean snapshot for event",
-                },
-                status_code=400,
-            )
+        webp_bytes, error_response = await asyncio.to_thread(_load_clean_webp)
+        if error_response is not None:
+            return error_response
 
     headers = {
         "Content-Type": "image/webp",
@@ -1575,10 +1685,28 @@ async def preview_gif(
         2592000, description="Max cache age in seconds. Default 30 days in seconds."
     ),
 ):
-    if datetime.fromtimestamp(start_ts) < datetime.now().replace(minute=0, second=0):
+    if not math.isfinite(start_ts):
+        return JSONResponse(
+            content={"success": False, "message": "Invalid preview time range"},
+            status_code=400,
+        )
+
+    is_past_hour = datetime.fromtimestamp(start_ts) < datetime.now().replace(
+        minute=0, second=0
+    )
+    if not _validate_preview_range(start_ts, end_ts, allow_inf_end=not is_past_hour):
+        return JSONResponse(
+            content={
+                "success": False,
+                "message": "Invalid preview time range (max 1 hour)",
+            },
+            status_code=400,
+        )
+
+    if is_past_hour:
         # has preview mp4
-        try:
-            preview: Previews = (
+        def _find_preview():
+            return (
                 Previews.select(
                     Previews.camera,
                     Previews.path,
@@ -1596,6 +1724,9 @@ async def preview_gif(
                 .limit(1)
                 .get()
             )
+
+        try:
+            preview: Previews = await asyncio.to_thread(_find_preview)
         except DoesNotExist:
             return JSONResponse(
                 content={"success": False, "message": "Preview not found"},
@@ -1631,11 +1762,20 @@ async def preview_gif(
             "-",
         ]
 
-        process = await asyncio.to_thread(
-            sp.run,
-            ffmpeg_cmd,
-            capture_output=True,
-        )
+        try:
+            async with _PREVIEW_FFMPEG_SEMAPHORE:
+                process = await asyncio.to_thread(
+                    sp.run,
+                    ffmpeg_cmd,
+                    capture_output=True,
+                    timeout=60,
+                )
+        except sp.TimeoutExpired:
+            logger.error("Preview gif generation timed out for %s", camera_name)
+            return JSONResponse(
+                content={"success": False, "message": "Preview generation timed out"},
+                status_code=504,
+            )
 
         if process.returncode != 0:
             logger.error(process.stderr)
@@ -1649,35 +1789,32 @@ async def preview_gif(
         # need to generate from existing images
         preview_dir = os.path.join(CACHE_DIR, "preview_frames")
 
-        if not os.path.isdir(preview_dir):
-            return JSONResponse(
-                content={"success": False, "message": "Preview not found"},
-                status_code=404,
-            )
+        def _collect_preview_frames() -> list[str] | None:
+            if not os.path.isdir(preview_dir):
+                return None
 
-        file_start = f"preview_{camera_name}-"
-        start_file = f"{file_start}{start_ts}.{PREVIEW_FRAME_TYPE}"
-        end_file = f"{file_start}{end_ts}.{PREVIEW_FRAME_TYPE}"
+            file_start = f"preview_{camera_name}-"
+            start_file = f"{file_start}{start_ts}.{PREVIEW_FRAME_TYPE}"
+            end_file = f"{file_start}{end_ts}.{PREVIEW_FRAME_TYPE}"
 
-        camera_files = [
-            entry.name
-            for entry in os.scandir(preview_dir)
-            if is_camera_preview_frame(entry.name, camera_name)
-        ]
-        camera_files.sort()
+            camera_files = [
+                entry.name
+                for entry in os.scandir(preview_dir)
+                if is_camera_preview_frame(entry.name, camera_name)
+            ]
+            camera_files.sort()
 
-        selected_previews = []
+            selected: list[str] = []
+            for file in camera_files:
+                if file < start_file:
+                    continue
+                if file > end_file:
+                    break
+                selected.append(f"file '{os.path.join(preview_dir, file)}'")
+                selected.append("duration 0.12")
+            return selected
 
-        for file in camera_files:
-            if file < start_file:
-                continue
-
-            if file > end_file:
-                break
-
-            selected_previews.append(f"file '{os.path.join(preview_dir, file)}'")
-            selected_previews.append("duration 0.12")
-
+        selected_previews = await asyncio.to_thread(_collect_preview_frames)
         if not selected_previews:
             return JSONResponse(
                 content={"success": False, "message": "Preview not found"},
@@ -1711,12 +1848,21 @@ async def preview_gif(
             "-",
         ]
 
-        process = await asyncio.to_thread(
-            sp.run,
-            ffmpeg_cmd,
-            input=str.encode("\n".join(selected_previews)),
-            capture_output=True,
-        )
+        try:
+            async with _PREVIEW_FFMPEG_SEMAPHORE:
+                process = await asyncio.to_thread(
+                    sp.run,
+                    ffmpeg_cmd,
+                    input=str.encode("\n".join(selected_previews)),
+                    capture_output=True,
+                    timeout=60,
+                )
+        except sp.TimeoutExpired:
+            logger.error("Preview gif generation timed out for %s", camera_name)
+            return JSONResponse(
+                content={"success": False, "message": "Preview generation timed out"},
+                status_code=504,
+            )
 
         if process.returncode != 0:
             logger.error(process.stderr)
@@ -1750,6 +1896,24 @@ async def preview_mp4(
         604800, description="Max cache age in seconds. Default 7 days in seconds."
     ),
 ):
+    if not math.isfinite(start_ts):
+        return JSONResponse(
+            content={"success": False, "message": "Invalid preview time range"},
+            status_code=400,
+        )
+
+    is_past_hour = datetime.fromtimestamp(start_ts) < datetime.now().replace(
+        minute=0, second=0
+    )
+    if not _validate_preview_range(start_ts, end_ts, allow_inf_end=not is_past_hour):
+        return JSONResponse(
+            content={
+                "success": False,
+                "message": "Invalid preview time range (max 1 hour)",
+            },
+            status_code=400,
+        )
+
     file_name = sanitize_filename(f"preview_{camera_name}_{start_ts}-{end_ts}.mp4")
 
     if len(file_name) > 1000:
@@ -1765,10 +1929,10 @@ async def preview_mp4(
 
     path = os.path.join(CACHE_DIR, file_name)
 
-    if datetime.fromtimestamp(start_ts) < datetime.now().replace(minute=0, second=0):
+    if is_past_hour:
         # has preview mp4
-        try:
-            preview: Previews = (
+        def _find_preview():
+            return (
                 Previews.select(
                     Previews.camera,
                     Previews.path,
@@ -1786,6 +1950,9 @@ async def preview_mp4(
                 .limit(1)
                 .get()
             )
+
+        try:
+            preview: Previews = await asyncio.to_thread(_find_preview)
         except DoesNotExist:
             preview = None
 
@@ -1823,11 +1990,20 @@ async def preview_mp4(
             path,
         ]
 
-        process = await asyncio.to_thread(
-            sp.run,
-            ffmpeg_cmd,
-            capture_output=True,
-        )
+        try:
+            async with _PREVIEW_FFMPEG_SEMAPHORE:
+                process = await asyncio.to_thread(
+                    sp.run,
+                    ffmpeg_cmd,
+                    capture_output=True,
+                    timeout=60,
+                )
+        except sp.TimeoutExpired:
+            logger.error("Preview mp4 generation timed out for %s", camera_name)
+            return JSONResponse(
+                content={"success": False, "message": "Preview generation timed out"},
+                status_code=504,
+            )
 
         if process.returncode != 0:
             logger.error(process.stderr)
@@ -1840,35 +2016,32 @@ async def preview_mp4(
         # need to generate from existing images
         preview_dir = os.path.join(CACHE_DIR, "preview_frames")
 
-        if not os.path.isdir(preview_dir):
-            return JSONResponse(
-                content={"success": False, "message": "Preview not found"},
-                status_code=404,
-            )
+        def _collect_preview_frames() -> list[str] | None:
+            if not os.path.isdir(preview_dir):
+                return None
 
-        file_start = f"preview_{camera_name}-"
-        start_file = f"{file_start}{start_ts}.{PREVIEW_FRAME_TYPE}"
-        end_file = f"{file_start}{end_ts}.{PREVIEW_FRAME_TYPE}"
+            file_start = f"preview_{camera_name}-"
+            start_file = f"{file_start}{start_ts}.{PREVIEW_FRAME_TYPE}"
+            end_file = f"{file_start}{end_ts}.{PREVIEW_FRAME_TYPE}"
 
-        camera_files = [
-            entry.name
-            for entry in os.scandir(preview_dir)
-            if is_camera_preview_frame(entry.name, camera_name)
-        ]
-        camera_files.sort()
+            camera_files = [
+                entry.name
+                for entry in os.scandir(preview_dir)
+                if is_camera_preview_frame(entry.name, camera_name)
+            ]
+            camera_files.sort()
 
-        selected_previews = []
+            selected: list[str] = []
+            for file in camera_files:
+                if file < start_file:
+                    continue
+                if file > end_file:
+                    break
+                selected.append(f"file '{os.path.join(preview_dir, file)}'")
+                selected.append("duration 0.12")
+            return selected
 
-        for file in camera_files:
-            if file < start_file:
-                continue
-
-            if file > end_file:
-                break
-
-            selected_previews.append(f"file '{os.path.join(preview_dir, file)}'")
-            selected_previews.append("duration 0.12")
-
+        selected_previews = await asyncio.to_thread(_collect_preview_frames)
         if not selected_previews:
             return JSONResponse(
                 content={"success": False, "message": "Preview not found"},
@@ -1900,12 +2073,21 @@ async def preview_mp4(
             path,
         ]
 
-        process = await asyncio.to_thread(
-            sp.run,
-            ffmpeg_cmd,
-            input=str.encode("\n".join(selected_previews)),
-            capture_output=True,
-        )
+        try:
+            async with _PREVIEW_FFMPEG_SEMAPHORE:
+                process = await asyncio.to_thread(
+                    sp.run,
+                    ffmpeg_cmd,
+                    input=str.encode("\n".join(selected_previews)),
+                    capture_output=True,
+                    timeout=60,
+                )
+        except sp.TimeoutExpired:
+            logger.error("Preview mp4 generation timed out for %s", camera_name)
+            return JSONResponse(
+                content={"success": False, "message": "Preview generation timed out"},
+                status_code=504,
+            )
 
         if process.returncode != 0:
             logger.error(process.stderr)
@@ -1913,6 +2095,8 @@ async def preview_mp4(
                 content={"success": False, "message": "Unable to create preview gif"},
                 status_code=500,
             )
+
+    await asyncio.to_thread(_cleanup_preview_cache, CACHE_DIR)
 
     headers = {
         "Content-Description": "File Transfer",
@@ -2026,20 +2210,25 @@ async def preview_thumbnail(request: Request, file_name: str):
 )
 async def label_thumbnail(request: Request, camera_name: str, label: str):
     label = unquote(label)
-    event_query = Event.select(fn.MAX(Event.id)).where(Event.camera == camera_name)
-    if label != "any":
-        event_query = event_query.where(Event.label == label)
+
+    def _get_latest_event_id():
+        event_query = Event.select(fn.MAX(Event.id)).where(Event.camera == camera_name)
+        if label != "any":
+            event_query = event_query.where(Event.label == label)
+        return event_query.scalar()
+
+    def _blank_thumbnail() -> bytes:
+        frame = np.zeros((175, 175, 3), np.uint8)
+        _ret, jpg = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+        return jpg.tobytes()
 
     try:
-        event_id = event_query.scalar()
+        event_id = await asyncio.to_thread(_get_latest_event_id)
 
         return await event_thumbnail(request, event_id, Extension.jpg, 60)
     except DoesNotExist:
-        frame = np.zeros((175, 175, 3), np.uint8)
-        ret, jpg = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
-
         return Response(
-            jpg.tobytes(),
+            await asyncio.to_thread(_blank_thumbnail),
             media_type="image/jpeg",
             headers={"Cache-Control": "no-store"},
         )
@@ -2050,14 +2239,17 @@ async def label_thumbnail(request: Request, camera_name: str, label: str):
 )
 async def label_clip(request: Request, camera_name: str, label: str):
     label = unquote(label)
-    event_query = Event.select(fn.MAX(Event.id)).where(
-        Event.camera == camera_name, Event.has_clip == True
-    )
-    if label != "any":
-        event_query = event_query.where(Event.label == label)
+
+    def _get_latest_clip_event():
+        event_query = Event.select(fn.MAX(Event.id)).where(
+            Event.camera == camera_name, Event.has_clip == True
+        )
+        if label != "any":
+            event_query = event_query.where(Event.label == label)
+        return event_query.get()
 
     try:
-        event = event_query.get()
+        event = await asyncio.to_thread(_get_latest_clip_event)
 
         return await event_clip(request, event.id, 0)
     except DoesNotExist:
@@ -2072,30 +2264,35 @@ async def label_clip(request: Request, camera_name: str, label: str):
 async def label_snapshot(request: Request, camera_name: str, label: str):
     """Returns the snapshot image from the latest event for the given camera and label combo"""
     label = unquote(label)
-    if label == "any":
-        event_query = (
-            Event.select(Event.id)
-            .where(Event.camera == camera_name)
-            .where(Event.has_snapshot == True)
-            .order_by(Event.start_time.desc())
-        )
-    else:
-        event_query = (
-            Event.select(Event.id)
-            .where(Event.camera == camera_name)
-            .where(Event.label == label)
-            .where(Event.has_snapshot == True)
-            .order_by(Event.start_time.desc())
-        )
 
-    try:
-        event: Event = event_query.get()
-        return await event_snapshot(request, event.id, MediaEventsSnapshotQueryParams())
-    except DoesNotExist:
+    def _get_latest_snapshot_event():
+        if label == "any":
+            event_query = (
+                Event.select(Event.id)
+                .where(Event.camera == camera_name)
+                .where(Event.has_snapshot == True)
+                .order_by(Event.start_time.desc())
+            )
+        else:
+            event_query = (
+                Event.select(Event.id)
+                .where(Event.camera == camera_name)
+                .where(Event.label == label)
+                .where(Event.has_snapshot == True)
+                .order_by(Event.start_time.desc())
+            )
+        return event_query.get()
+
+    def _blank_snapshot() -> bytes:
         frame = np.zeros((720, 1280, 3), np.uint8)
         _, jpg = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+        return jpg.tobytes()
 
+    try:
+        event: Event = await asyncio.to_thread(_get_latest_snapshot_event)
+        return await event_snapshot(request, event.id, MediaEventsSnapshotQueryParams())
+    except DoesNotExist:
         return Response(
-            jpg.tobytes(),
+            await asyncio.to_thread(_blank_snapshot),
             media_type="image/jpeg",
         )

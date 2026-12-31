@@ -2352,6 +2352,8 @@ paths:
           required: false
           schema:
             type: integer
+            maximum: 5000
+            minimum: 1
             title: Limit
         - name: severity
           in: query
@@ -2574,6 +2576,8 @@ paths:
           required: false
           schema:
             type: integer
+            maximum: 3600
+            minimum: 1
             default: 30
             title: Scale
       responses:
@@ -3529,6 +3533,8 @@ paths:
           required: false
           schema:
             type: integer
+            maximum: 5000
+            minimum: 1
             default: 100
             title: Limit
         - name: source_id
@@ -3606,6 +3612,8 @@ paths:
           schema:
             anyOf:
               - type: integer
+                maximum: 5000
+                minimum: 1
               - type: 'null'
             default: 200
             title: Limit
@@ -4846,6 +4854,8 @@ paths:
           schema:
             anyOf:
               - type: integer
+                maximum: 5000
+                minimum: 1
               - type: 'null'
             default: 100
             title: Limit
@@ -5043,6 +5053,8 @@ paths:
           required: false
           schema:
             type: integer
+            maximum: 500
+            minimum: 1
             default: 10
             title: Limit
       responses:
@@ -5153,6 +5165,8 @@ paths:
           schema:
             anyOf:
               - type: integer
+                maximum: 500
+                minimum: 1
               - type: 'null'
             default: 50
             title: Limit
@@ -6096,6 +6110,8 @@ paths:
           required: false
           schema:
             type: integer
+            maximum: 30
+            minimum: 1
             default: 3
             title: Fps
         - name: height
@@ -6103,6 +6119,8 @@ paths:
           required: false
           schema:
             type: integer
+            maximum: 2160
+            minimum: 32
             default: 360
             title: Height
         - name: bbox
@@ -6642,6 +6660,7 @@ paths:
           required: false
           schema:
             type: integer
+            maximum: 300
             minimum: 0
             description: Padding to apply to the vod.
             default: 0

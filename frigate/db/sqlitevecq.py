@@ -9,7 +9,7 @@ from playhouse.sqliteq import SqliteQueueDatabase
 
 logger = logging.getLogger(__name__)
 
-REGEXP_TIMEOUT_SECONDS = 1.0
+REGEXP_TIMEOUT_SECONDS = 0.05
 
 
 class SqliteVecQueueDatabase(SqliteQueueDatabase):

@@ -324,13 +324,20 @@ class RecordingMaintainer(threading.Thread):
     async def move_files(self) -> None:
         self.probe_semaphore = asyncio.Semaphore(MAX_CONCURRENT_SEGMENT_PROBES)
 
-        cache_files = [
-            d
-            for d in os.listdir(CACHE_DIR)
-            if os.path.isfile(os.path.join(CACHE_DIR, d))
-            and d.endswith(".mp4")
-            and not d.startswith("preview_")
-        ]
+        now_ts = time.time()
+        cache_files = []
+        for d in os.listdir(CACHE_DIR):
+            full_path = os.path.join(CACHE_DIR, d)
+            if not os.path.isfile(full_path) or not d.endswith(".mp4"):
+                continue
+            if d.startswith("preview_"):
+                try:
+                    if now_ts - os.path.getmtime(full_path) > 600:
+                        os.unlink(full_path)
+                except OSError:
+                    pass
+                continue
+            cache_files.append(d)
 
         # publish newest cached segment per camera stream (including in use files)
         newest_cache_segments: dict[tuple[str, str], dict[str, Any]] = {}
