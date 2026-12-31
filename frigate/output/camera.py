@@ -25,11 +25,13 @@ class FFMpegConverter(threading.Thread):
         out_width: int,
         out_height: int,
         quality: int,
+        camera_stop_event: threading.Event | None = None,
     ):
         super().__init__(name=f"{camera}_output_converter")
         self.camera = camera
         self.input_queue = input_queue
         self.stop_event = stop_event
+        self.camera_stop_event = camera_stop_event
 
         ffmpeg_cmd = [
             ffmpeg.ffmpeg_path,
@@ -66,6 +68,11 @@ class FFMpegConverter(threading.Thread):
             start_new_session=True,
         )
 
+    def _should_stop(self) -> bool:
+        return self.stop_event.is_set() or (
+            self.camera_stop_event is not None and self.camera_stop_event.is_set()
+        )
+
     def __write(self, b: bytes) -> None:
         assert self.process.stdin is not None
         self.process.stdin.write(b)
@@ -86,12 +93,14 @@ class FFMpegConverter(threading.Thread):
             self.process.communicate()
 
     def run(self) -> None:
-        while not self.stop_event.is_set():
+        while not self._should_stop():
             try:
                 frame = self.input_queue.get(True, timeout=1)
                 self.__write(frame)
             except queue.Empty:
                 pass
+            except (BrokenPipeError, OSError):
+                break
 
         self.exit()
 
@@ -104,16 +113,23 @@ class BroadcastThread(threading.Thread):
         websocket_server: Any,
         stop_event: MpEvent,
         config: FrigateConfig,
+        camera_stop_event: threading.Event | None = None,
     ):
         super().__init__()
         self.camera = camera
         self.converter = converter
         self.websocket_server = websocket_server
         self.stop_event = stop_event
+        self.camera_stop_event = camera_stop_event
         self.config = config
 
+    def _should_stop(self) -> bool:
+        return self.stop_event.is_set() or (
+            self.camera_stop_event is not None and self.camera_stop_event.is_set()
+        )
+
     def run(self) -> None:
-        while not self.stop_event.is_set():
+        while not self._should_stop():
             buf = self.converter.read(65536)
             if buf:
                 manager = self.websocket_server.manager
@@ -141,6 +157,7 @@ class JsmpegCamera:
         websocket_server: Any,
     ) -> None:
         self.config = config
+        self._stop_event = threading.Event()
         self.input: queue.Queue[bytes] = queue.Queue(maxsize=config.detect.fps)
         width = int(
             config.live.height * (config.frame_shape[1] / config.frame_shape[0])
@@ -155,6 +172,7 @@ class JsmpegCamera:
             width,
             config.live.height,
             config.live.quality,
+            camera_stop_event=self._stop_event,
         )
         self.broadcaster = BroadcastThread(
             config.name or "",
@@ -162,6 +180,7 @@ class JsmpegCamera:
             websocket_server,
             stop_event,
             frigate_config,
+            camera_stop_event=self._stop_event,
         )
 
         self.converter.start()
@@ -175,5 +194,6 @@ class JsmpegCamera:
             pass
 
     def stop(self) -> None:
-        self.converter.join()
-        self.broadcaster.join()
+        self._stop_event.set()
+        self.converter.join(timeout=5)
+        self.broadcaster.join(timeout=5)

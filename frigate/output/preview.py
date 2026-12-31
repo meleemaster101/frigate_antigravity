@@ -179,18 +179,27 @@ class FFMpegConverter(threading.Thread):
                 input="\n".join(playlist),
                 encoding="ascii",
                 capture_output=True,
+                timeout=60,
             )
         except BlockingIOError:
             logger.warning(
                 f"Failed to create preview for {self.config.name}, retrying..."
             )
             time.sleep(2)
-            p = sp.run(
-                self.ffmpeg_cmd.split(" "),
-                input="\n".join(playlist),
-                encoding="ascii",
-                capture_output=True,
-            )
+            try:
+                p = sp.run(
+                    self.ffmpeg_cmd.split(" "),
+                    input="\n".join(playlist),
+                    encoding="ascii",
+                    capture_output=True,
+                    timeout=60,
+                )
+            except sp.TimeoutExpired:
+                logger.error(f"Timed out creating preview for {self.config.name}")
+                return
+        except sp.TimeoutExpired:
+            logger.error(f"Timed out creating preview for {self.config.name}")
+            return
 
         start = self.frame_times[0]
         end = self.frame_times[-1]

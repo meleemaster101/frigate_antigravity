@@ -123,6 +123,9 @@ def get_camera_regions_grid(
             if len(cell["sizes"]) == 0:
                 continue
 
+            if len(cell["sizes"]) > 1000:
+                cell["sizes"] = cell["sizes"][-1000:]
+
             std_dev = np.std(cell["sizes"])
             mean = np.mean(cell["sizes"])
             logger.debug(f"std dev: {std_dev} mean: {mean}")

@@ -917,10 +917,12 @@ class EmbeddingMaintainer(threading.Thread):
 
     def _embed_thumbnail(self, event_id: str, thumbnail: bytes) -> None:
         """Embed the thumbnail for an event."""
-        if not self.config.semantic_search.enabled:
+        if not self.config.semantic_search.enabled or not thumbnail:
             return
 
         try:
             self.embeddings.embed_thumbnail(event_id, thumbnail)
-        except ValueError:
-            logger.warning(f"Failed to embed thumbnail for event {event_id}")
+        except Exception:
+            logger.warning(
+                f"Failed to embed thumbnail for event {event_id}", exc_info=True
+            )

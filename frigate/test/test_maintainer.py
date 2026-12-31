@@ -431,6 +431,7 @@ class TestMoveSegment(unittest.IsolatedAsyncioTestCase):
             Path(args[-1]).write_bytes(b"remuxed")
             process = MagicMock()
             process.wait = AsyncMock()
+            process.communicate = AsyncMock(return_value=(b"", b""))
             process.returncode = returncode
             process.stderr = None
             return process

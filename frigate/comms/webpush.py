@@ -354,6 +354,26 @@ class WebPushClient(Communicator):
         )
         self.suspension_thread.start()
 
+    def _get_claim_headers(self, endpoint: str) -> dict[str, str]:
+        now = datetime.datetime.now().timestamp()
+        if self.refresh < now:
+            self.refresh = int(
+                (datetime.datetime.now() + datetime.timedelta(hours=1)).timestamp()
+            )
+            self.claim_headers.clear()
+
+        aud = _vapid_audience(endpoint)
+        cached = self.claim_headers.get(aud)
+        if cached is None:
+            claim = {
+                "sub": f"mailto:{self.config.notifications.email}",
+                "aud": aud,
+                "exp": self.refresh,
+            }
+            cached = self.vapid.sign(claim)
+            self.claim_headers[aud] = cached
+        return cached.copy()
+
     def check_registrations(self) -> None:
         # check for valid claim or create new one
         now = datetime.datetime.now().timestamp()
@@ -361,6 +381,7 @@ class WebPushClient(Communicator):
             self.refresh = int(
                 (datetime.datetime.now() + datetime.timedelta(hours=1)).timestamp()
             )
+            self.claim_headers.clear()
             endpoints: set[str] = set()
 
             # get a unique set of push endpoints
@@ -560,41 +581,48 @@ class WebPushClient(Communicator):
                 notification = self.notification_queue.get(timeout=1.0)
                 self.check_registrations()
 
-                for pusher in self.web_pushers[notification.user]:
-                    endpoint = pusher.subscription_info["endpoint"]
+                for pusher in list(self.web_pushers.get(notification.user, [])):
+                    try:
+                        endpoint = pusher.subscription_info["endpoint"]
 
-                    headers = self.claim_headers[_vapid_audience(endpoint)].copy()
-                    headers["urgency"] = "high"
+                        headers = self._get_claim_headers(endpoint)
+                        headers["urgency"] = "high"
 
-                    resp = pusher.send(
-                        headers=headers,
-                        ttl=notification.ttl,
-                        data=json.dumps(
-                            {
-                                "title": notification.title,
-                                "message": notification.message,
-                                "direct_url": notification.direct_url,
-                                "image": notification.image,
-                                "id": notification.payload.get("after", {}).get(
-                                    "id", ""
-                                ),
-                                "type": notification.notification_type,
-                            }
-                        ),
-                        timeout=10,
-                    )
-
-                    if resp.status_code in (404, 410):
-                        with self.expired_subs_lock:
-                            self.expired_subs.setdefault(notification.user, []).append(
-                                endpoint
-                            )
-                        logger.debug(
-                            f"Notification endpoint expired for {notification.user}, received {resp.status_code}"
+                        resp = pusher.send(
+                            headers=headers,
+                            ttl=notification.ttl,
+                            data=json.dumps(
+                                {
+                                    "title": notification.title,
+                                    "message": notification.message,
+                                    "direct_url": notification.direct_url,
+                                    "image": notification.image,
+                                    "id": notification.payload.get("after", {}).get(
+                                        "id", ""
+                                    ),
+                                    "type": notification.notification_type,
+                                }
+                            ),
+                            timeout=10,
                         )
-                    elif resp.status_code != 201:
-                        logger.warning(
-                            f"Failed to send notification to {notification.user} :: {resp.status_code}"
+
+                        if resp.status_code in (404, 410):
+                            with self.expired_subs_lock:
+                                self.expired_subs.setdefault(
+                                    notification.user, []
+                                ).append(endpoint)
+                            logger.debug(
+                                f"Notification endpoint expired for {notification.user}, received {resp.status_code}"
+                            )
+                        elif resp.status_code != 201:
+                            logger.warning(
+                                f"Failed to send notification to {notification.user} :: {resp.status_code}"
+                            )
+                    except Exception as e:
+                        logger.error(
+                            "Error sending notification to %s: %s",
+                            notification.user,
+                            e,
                         )
 
             except queue.Empty:

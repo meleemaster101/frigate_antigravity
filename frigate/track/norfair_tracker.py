@@ -42,45 +42,61 @@ logger = logging.getLogger(__name__)
 def distance(detection: np.ndarray, estimate: np.ndarray) -> float:
     # ultimately, this should try and estimate distance in 3-dimensional space
     # consider change in location, width, and height
+    import math
 
-    estimate_dim = np.diff(estimate, axis=0).flatten()
-    detection_dim = np.diff(detection, axis=0).flatten()
+    e_x0 = float(estimate[0, 0])
+    e_y0 = float(estimate[0, 1])
+    e_x1 = float(estimate[1, 0])
+    e_y1 = float(estimate[1, 1])
+    d_x0 = float(detection[0, 0])
+    d_y0 = float(detection[0, 1])
+    d_x1 = float(detection[1, 0])
+    d_y1 = float(detection[1, 1])
+
+    est_w = e_x1 - e_x0
+    est_h = e_y1 - e_y0
+    det_w = d_x1 - d_x0
+    det_h = d_y1 - d_y0
 
     # Guard against degenerate or non-finite boxes
     if (
-        not np.all(np.isfinite(estimate_dim))
-        or not np.all(np.isfinite(detection_dim))
-        or estimate_dim[0] <= 0
-        or estimate_dim[1] <= 0
-        or detection_dim[0] <= 0
-        or detection_dim[1] <= 0
+        not (
+            math.isfinite(e_x0)
+            and math.isfinite(e_y0)
+            and math.isfinite(e_x1)
+            and math.isfinite(e_y1)
+            and math.isfinite(d_x0)
+            and math.isfinite(d_y0)
+            and math.isfinite(d_x1)
+            and math.isfinite(d_y1)
+            and math.isfinite(est_w)
+            and math.isfinite(est_h)
+            and math.isfinite(det_w)
+            and math.isfinite(det_h)
+        )
+        or est_w <= 0.0
+        or est_h <= 0.0
+        or det_w <= 0.0
+        or det_h <= 0.0
     ):
         return float("inf")
 
     # get bottom center positions
-    detection_position = np.array(
-        [np.average(detection[:, 0]), np.max(detection[:, 1])]
-    )
-    estimate_position = np.array([np.average(estimate[:, 0]), np.max(estimate[:, 1])])
+    det_cx = 0.5 * (d_x0 + d_x1)
+    det_by = d_y1 if d_y1 >= d_y0 else d_y0
+    est_cx = 0.5 * (e_x0 + e_x1)
+    est_by = e_y1 if e_y1 >= e_y0 else e_y0
 
-    distance = (detection_position - estimate_position).astype(float)
-    # change in x relative to w
-    distance[0] /= estimate_dim[0]
-    # change in y relative to h
-    distance[1] /= estimate_dim[1]
+    # change in x relative to w and y relative to h
+    dx = (det_cx - est_cx) / est_w
+    dy = (det_by - est_by) / est_h
 
-    # get ratio of widths and heights
-    # normalize to 1
-    widths = np.sort([estimate_dim[0], detection_dim[0]])
-    heights = np.sort([estimate_dim[1], detection_dim[1]])
-    width_ratio = widths[1] / widths[0] - 1.0
-    height_ratio = heights[1] / heights[0] - 1.0
-
-    # change vector is relative x,y change and w,h ratio
-    change = np.append(distance, np.array([width_ratio, height_ratio]))
+    # get ratio of widths and heights, normalized to >= 1 then minus 1
+    width_ratio = (det_w / est_w if det_w >= est_w else est_w / det_w) - 1.0
+    height_ratio = (det_h / est_h if det_h >= est_h else est_h / det_h) - 1.0
 
     # calculate euclidean distance of the change vector
-    return float(np.linalg.norm(change))
+    return math.hypot(dx, dy, width_ratio, height_ratio)
 
 
 def frigate_distance(detection: Detection, tracked_object: TrackedObject) -> float:

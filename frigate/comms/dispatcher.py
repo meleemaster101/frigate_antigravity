@@ -447,15 +447,16 @@ class Dispatcher:
             "onConnect": self.publish_runtime_snapshot,
         }
 
-        if topic.endswith("set") or topic.endswith("ptz") or topic.endswith("suspend"):
+        parts = topic.split("/")
+        action = parts[-1]
+        if action in ("set", "ptz", "suspend"):
             try:
-                parts = topic.split("/")
-                if len(parts) == 3 and topic.endswith("set"):
+                if len(parts) == 3 and action == "set":
                     # example /cam_name/detect/set payload=ON|OFF
                     camera_name = parts[-3]
                     command = parts[-2]
                     handle_camera_command("set", camera_name, command, payload)
-                elif len(parts) == 4 and topic.endswith("set"):
+                elif len(parts) == 4 and action == "set":
                     # example /cam_name/motion_mask/mask_name/set payload=ON|OFF
                     camera_name = parts[-4]
                     command = parts[-3]
@@ -463,23 +464,21 @@ class Dispatcher:
                     handle_camera_command(
                         "set", camera_name, command, payload, sub_command
                     )
-                elif len(parts) == 2 and topic.endswith("set"):
+                elif len(parts) == 2 and action == "set":
                     command = parts[-2]
                     self._global_settings_handlers[command](payload)
-                elif len(parts) == 2 and topic.endswith("ptz"):
+                elif len(parts) == 2 and action == "ptz":
                     # example /cam_name/ptz payload=MOVE_UP|MOVE_DOWN|STOP...
                     camera_name = parts[-2]
                     handle_camera_command("ptz", camera_name, "", payload)
-                elif len(parts) == 3 and topic.endswith("suspend"):
+                elif len(parts) == 3 and action == "suspend":
                     # example /cam_name/notifications/suspend payload=duration
                     camera_name = parts[-3]
                     command = parts[-2]
                     if camera_name in self.config.cameras:
                         self._on_camera_notification_suspend(camera_name, payload)
-            except IndexError:
-                logger.error(
-                    f"Received invalid {topic.split('/')[-1]} command: {topic}"
-                )
+            except (IndexError, KeyError, ValueError):
+                logger.error(f"Received invalid {action} command: {topic}")
             return None
         elif topic in topic_handlers:
             return topic_handlers[topic]()
@@ -657,6 +656,9 @@ class Dispatcher:
 
     def _on_detect_command(self, camera_name: str, payload: str) -> None:
         """Callback for detect topic."""
+        if payload not in ("ON", "OFF"):
+            logger.warning(f"Received unsupported value for detect: {payload}")
+            return
         detect_settings = self.config.cameras[camera_name].detect
         motion_settings = self.config.cameras[camera_name].motion
 
@@ -691,6 +693,9 @@ class Dispatcher:
 
     def _on_enabled_command(self, camera_name: str, payload: str) -> None:
         """Callback for camera topic."""
+        if payload not in ("ON", "OFF"):
+            logger.warning(f"Received unsupported value for enabled: {payload}")
+            return
         camera_settings = self.config.cameras[camera_name]
 
         if payload == "ON":
@@ -716,6 +721,9 @@ class Dispatcher:
 
     def _on_motion_command(self, camera_name: str, payload: str) -> None:
         """Callback for motion topic."""
+        if payload not in ("ON", "OFF"):
+            logger.warning(f"Received unsupported value for motion: {payload}")
+            return
         detect_settings = self.config.cameras[camera_name].detect
         motion_settings = self.config.cameras[camera_name].motion
 
@@ -744,6 +752,11 @@ class Dispatcher:
         self, camera_name: str, payload: str
     ) -> None:
         """Callback for improve_contrast topic."""
+        if payload not in ("ON", "OFF"):
+            logger.warning(
+                f"Received unsupported value for improve_contrast: {payload}"
+            )
+            return
         motion_settings = self.config.cameras[camera_name].motion
 
         if payload == "ON":
@@ -763,6 +776,9 @@ class Dispatcher:
 
     def _on_ptz_autotracker_command(self, camera_name: str, payload: str) -> None:
         """Callback for ptz_autotracker topic."""
+        if payload not in ("ON", "OFF"):
+            logger.warning(f"Received unsupported value for ptz_autotracker: {payload}")
+            return
         ptz_autotracker_settings = self.config.cameras[camera_name].onvif.autotracking
 
         if payload == "ON":
@@ -798,6 +814,11 @@ class Dispatcher:
                 f"Received unsupported value for motion contour area: {payload}"
             )
             return
+        if not (0 <= payload <= 100000):
+            logger.warning(
+                f"Received out-of-range value for motion contour area: {payload}"
+            )
+            return
 
         motion_settings = self.config.cameras[camera_name].motion
         logger.info(f"Setting motion contour area for {camera_name}: {payload}")
@@ -815,6 +836,11 @@ class Dispatcher:
         except ValueError:
             logger.warning(
                 f"Received unsupported value for motion threshold: {payload}"
+            )
+            return
+        if not (1 <= payload <= 255):
+            logger.warning(
+                f"Received out-of-range value for motion threshold: {payload}"
             )
             return
 
@@ -861,6 +887,9 @@ class Dispatcher:
 
     def _on_audio_command(self, camera_name: str, payload: str) -> None:
         """Callback for audio topic."""
+        if payload not in ("ON", "OFF"):
+            logger.warning(f"Received unsupported value for audio: {payload}")
+            return
         audio_settings = self.config.cameras[camera_name].audio
 
         if payload == "ON":
@@ -887,6 +916,11 @@ class Dispatcher:
 
     def _on_audio_transcription_command(self, camera_name: str, payload: str) -> None:
         """Callback for live audio transcription topic."""
+        if payload not in ("ON", "OFF"):
+            logger.warning(
+                f"Received unsupported value for audio_transcription: {payload}"
+            )
+            return
         audio_transcription_settings = self.config.cameras[
             camera_name
         ].audio_transcription
@@ -918,6 +952,9 @@ class Dispatcher:
 
     def _on_recordings_command(self, camera_name: str, payload: str) -> None:
         """Callback for recordings topic."""
+        if payload not in ("ON", "OFF"):
+            logger.warning(f"Received unsupported value for recordings: {payload}")
+            return
         record_settings = self.config.cameras[camera_name].record
 
         if payload == "ON":
@@ -944,6 +981,9 @@ class Dispatcher:
 
     def _on_snapshots_command(self, camera_name: str, payload: str) -> None:
         """Callback for snapshots topic."""
+        if payload not in ("ON", "OFF"):
+            logger.warning(f"Received unsupported value for snapshots: {payload}")
+            return
         snapshots_settings = self.config.cameras[camera_name].snapshots
 
         if payload == "ON":
@@ -986,6 +1026,9 @@ class Dispatcher:
 
     def _on_birdseye_command(self, camera_name: str, payload: str) -> None:
         """Callback for birdseye topic."""
+        if payload not in ("ON", "OFF"):
+            logger.warning(f"Received unsupported value for birdseye: {payload}")
+            return
         birdseye_settings = self.config.cameras[camera_name].birdseye
 
         if payload == "ON":
@@ -1035,6 +1078,9 @@ class Dispatcher:
 
     def _on_camera_notification_command(self, camera_name: str, payload: str) -> None:
         """Callback for camera level notifications topic."""
+        if payload not in ("ON", "OFF"):
+            logger.warning(f"Received unsupported value for notifications: {payload}")
+            return
         notification_settings = self.config.cameras[camera_name].notifications
 
         if payload == "ON":
@@ -1076,6 +1122,9 @@ class Dispatcher:
         except ValueError:
             logger.error(f"Invalid suspension duration: {payload}")
             return
+        if not (0 <= duration <= 10080):
+            logger.warning(f"Out-of-range suspension duration: {duration}")
+            return
 
         if self.web_push_client is None:
             logger.error("WebPushClient not available for suspension")
@@ -1104,6 +1153,9 @@ class Dispatcher:
 
     def _on_alerts_command(self, camera_name: str, payload: str) -> None:
         """Callback for alerts topic."""
+        if payload not in ("ON", "OFF"):
+            logger.warning(f"Received unsupported value for review_alerts: {payload}")
+            return
         review_settings = self.config.cameras[camera_name].review
 
         if payload == "ON":
@@ -1129,6 +1181,11 @@ class Dispatcher:
 
     def _on_detections_command(self, camera_name: str, payload: str) -> None:
         """Callback for detections topic."""
+        if payload not in ("ON", "OFF"):
+            logger.warning(
+                f"Received unsupported value for review_detections: {payload}"
+            )
+            return
         review_settings = self.config.cameras[camera_name].review
 
         if payload == "ON":
@@ -1154,6 +1211,11 @@ class Dispatcher:
 
     def _on_object_description_command(self, camera_name: str, payload: str) -> None:
         """Callback for object description topic."""
+        if payload not in ("ON", "OFF"):
+            logger.warning(
+                f"Received unsupported value for object_descriptions: {payload}"
+            )
+            return
         genai_settings = self.config.cameras[camera_name].objects.genai
 
         if payload == "ON":
@@ -1179,6 +1241,11 @@ class Dispatcher:
 
     def _on_review_description_command(self, camera_name: str, payload: str) -> None:
         """Callback for review description topic."""
+        if payload not in ("ON", "OFF"):
+            logger.warning(
+                f"Received unsupported value for review_descriptions: {payload}"
+            )
+            return
         genai_settings = self.config.cameras[camera_name].review.genai
 
         if payload == "ON":

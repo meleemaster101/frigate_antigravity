@@ -1202,6 +1202,258 @@ class TestSecurityHardeningHttp(BaseTestHttp):
         )
         self.assertEqual(res["error"], "anchor_not_found")
 
+    def test_wave3_security_hardening(self):
+        import asyncio
+        import datetime
+        import sys
+        import zipfile
+        from unittest.mock import AsyncMock
+
+        import numpy as np
+
+        from frigate.comms import dispatcher as dispatcher_mod
+        from frigate.comms import ipc_util
+        from frigate.config import FrigateConfig
+        from frigate.detectors.plugins import axelera as axelera_mod
+        from frigate.detectors.plugins import memryx as memryx_mod
+        from frigate.motion.improved_motion import ImprovedMotionDetector
+        from frigate.record import maintainer as maintainer_mod
+        from frigate.track.norfair_tracker import distance as norfair_distance
+        from frigate.util import ffmpeg as ffmpeg_util
+        from frigate.util import object as object_util
+
+        # 1. ipc_util preserves monkeypatched endpoints and isolates default sockets
+        self.assertEqual(
+            ipc_util.resolve_ipc_socket_path(
+                "ipc:///tmp/custom_test", "ipc:///tmp/default", "test"
+            ),
+            "ipc:///tmp/custom_test",
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(ipc_util, "_NONROOT_SOCKET_DIR", tmpdir):
+                with patch("os.geteuid", return_value=1000):
+                    resolved = ipc_util.resolve_ipc_socket_path(
+                        "ipc:///tmp/default", "ipc:///tmp/default", "sock"
+                    )
+                    self.assertEqual(resolved, f"ipc://{tmpdir}/sock")
+                    self.assertEqual(os.stat(tmpdir).st_mode & 0o777, 0o700)
+
+        # 2. run_ffmpeg_with_progress bounds non-progress stderr and enforces timeout
+        with patch.object(
+            ffmpeg_util, "inject_progress_flags", side_effect=lambda c: c
+        ):
+            code, stderr = ffmpeg_util.run_ffmpeg_with_progress(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys; [sys.stderr.write(f'line-{i}\\n') for i in range(700)]",
+                ],
+                expected_duration_seconds=1.0,
+                use_low_priority=False,
+                timeout=10,
+            )
+            self.assertEqual(code, 0)
+            stderr_lines = [ln for ln in stderr.splitlines() if ln.strip()]
+            self.assertLessEqual(len(stderr_lines), 500)
+            self.assertIn("line-699", stderr)
+            self.assertNotIn("line-0\n", stderr)
+
+            code_to, _ = ffmpeg_util.run_ffmpeg_with_progress(
+                [sys.executable, "-c", "import time; time.sleep(5)"],
+                expected_duration_seconds=1.0,
+                use_low_priority=False,
+                timeout=0.3,
+            )
+            self.assertNotEqual(code_to, 0)
+
+        # 3. RecordingMaintainer.move_segment handles timeout without deadlock & removes partial file
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_path = os.path.join(tmpdir, "seg.mp4")
+            with open(cache_path, "wb") as f:
+                f.write(b"fake")
+            rm = object.__new__(maintainer_mod.RecordingMaintainer)
+            now_dt = datetime.datetime(2026, 1, 1, 0, 0, 0)
+            out_dir = os.path.join(tmpdir, "2026-01-01/00", "cam")
+            partial = os.path.join(out_dir, "00.00.mp4")
+
+            async def _fake_communicate():
+                with open(partial, "wb") as f:
+                    f.write(b"partial")
+                raise TimeoutError()
+
+            fake_proc = MagicMock()
+            fake_proc.communicate = AsyncMock(side_effect=_fake_communicate)
+            fake_proc.kill = MagicMock()
+            fake_proc.wait = AsyncMock(return_value=-9)
+            with (
+                patch.object(maintainer_mod, "RECORD_DIR", tmpdir),
+                patch(
+                    "asyncio.create_subprocess_exec", AsyncMock(return_value=fake_proc)
+                ),
+            ):
+                res = asyncio.run(
+                    rm.move_segment(
+                        "cam",
+                        "main",
+                        now_dt,
+                        now_dt,
+                        10.0,
+                        cache_path,
+                        MagicMock(),
+                    )
+                )
+                self.assertIsNone(res)
+                fake_proc.kill.assert_called_once()
+                fake_proc.wait.assert_awaited_once()
+                self.assertFalse(os.path.exists(partial))
+
+        # 4. object.py caps cell sizes to 1000 samples (verified in get_camera_regions_grid)
+        cfg = FrigateConfig.parse_object(
+            {
+                "mqtt": {"enabled": False},
+                "cameras": {
+                    "front_door": {
+                        "ffmpeg": {
+                            "inputs": [{"path": "rtsp://x", "roles": ["detect"]}]
+                        },
+                        "detect": {"width": 320, "height": 180},
+                    }
+                },
+            }
+        )
+        grid = object_util.create_empty_regions_grid()
+        fake_events_q = MagicMock()
+        fake_events_q.where.return_value = fake_events_q
+        fake_events_q.count.return_value = 1050
+        fake_timeline = [
+            {"source": "tracked_object", "data": {"box": [0.1, 0.1, 0.2, 0.2]}}
+            for _ in range(1050)
+        ]
+        fake_timeline_q = MagicMock()
+        fake_timeline_q.where.return_value = fake_timeline_q
+        fake_timeline_q.limit.return_value = fake_timeline_q
+        fake_timeline_q.dicts.return_value = fake_timeline
+        with (
+            patch.object(object_util.Regions, "select") as mock_r_sel,
+            patch.object(object_util.Regions, "insert") as mock_r_ins,
+            patch.object(object_util.Event, "select", return_value=fake_events_q),
+            patch.object(object_util.Timeline, "select", return_value=fake_timeline_q),
+        ):
+            mock_r_sel.return_value.where.return_value.get.side_effect = (
+                object_util.DoesNotExist("no cached grid")
+            )
+            mock_r_ins.return_value.on_conflict_replace.return_value.execute.return_value = None
+            grid = object_util.get_camera_regions_grid(
+                "front_door", cfg.cameras["front_door"].detect, 32
+            )
+        max_cell_len = max(len(c["sizes"]) for row in grid for c in row)
+        self.assertEqual(max_cell_len, 1000)
+
+        # 5. memryx & axelera reject zip path traversal, symlinks, and excessive entries
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sym_zip = os.path.join(tmpdir, "sym.zip")
+            with zipfile.ZipFile(sym_zip, "w") as zf:
+                zi = zipfile.ZipInfo("link")
+                zi.external_attr = (0o120777) << 16
+                zf.writestr(zi, "/etc/passwd")
+            dest = os.path.join(tmpdir, "out")
+            os.makedirs(dest, exist_ok=True)
+            with zipfile.ZipFile(sym_zip) as zf:
+                with self.assertRaises(ValueError):
+                    memryx_mod._safe_extract_zip(zf, dest)
+            with self.assertRaises(ValueError):
+                axelera_mod._extract_model_zip(sym_zip, dest)
+
+            trav_zip = os.path.join(tmpdir, "trav.zip")
+            with zipfile.ZipFile(trav_zip, "w") as zf:
+                zf.writestr("../escape.txt", b"bad")
+            with zipfile.ZipFile(trav_zip) as zf:
+                with self.assertRaises(ValueError):
+                    memryx_mod._safe_extract_zip(zf, dest)
+            with self.assertRaises(ValueError):
+                axelera_mod._extract_model_zip(trav_zip, dest)
+
+            many_zip = os.path.join(tmpdir, "many.zip")
+            with zipfile.ZipFile(many_zip, "w") as zf:
+                for i in range(1001):
+                    zf.writestr(f"f{i}", b"")
+            with zipfile.ZipFile(many_zip) as zf:
+                with self.assertRaises(ValueError):
+                    memryx_mod._safe_extract_zip(zf, dest)
+            with self.assertRaises(ValueError):
+                axelera_mod._extract_model_zip(many_zip, dest)
+
+        # 6. ImprovedMotionDetector bincount percentile + uint8 mask + cv2 blur runs cleanly
+        cfg = FrigateConfig.parse_object(
+            {
+                "mqtt": {"enabled": False},
+                "cameras": {
+                    "front_door": {
+                        "ffmpeg": {
+                            "inputs": [{"path": "rtsp://x", "roles": ["detect"]}]
+                        },
+                        "detect": {"width": 320, "height": 180},
+                    }
+                },
+            }
+        )
+        md = ImprovedMotionDetector(
+            (180, 320, 3), cfg.cameras["front_door"].motion, fps=5
+        )
+        self.assertTrue(hasattr(md, "mask_u8"))
+        frame = np.zeros((270, 320), dtype=np.uint8)
+        frame[40:120, 80:200] = 200
+        boxes = md.detect(frame)
+        self.assertIsInstance(boxes, list)
+
+        # 7. norfair_tracker.distance scalar parity & non-finite / degenerate guards
+        det = np.array([[10.0, 20.0], [50.0, 80.0]])
+        est = np.array([[15.0, 25.0], [65.0, 95.0]])
+        import math
+
+        d = norfair_distance(det, est)
+        self.assertAlmostEqual(
+            d,
+            math.hypot(
+                -10.0 / 50.0, -15.0 / 70.0, 50.0 / 40.0 - 1.0, 70.0 / 60.0 - 1.0
+            ),
+            places=6,
+        )
+        self.assertEqual(
+            norfair_distance(np.array([[10.0, 20.0], [10.0, 80.0]]), est),
+            float("inf"),
+        )
+        self.assertEqual(
+            norfair_distance(np.array([[float("nan"), 20.0], [50.0, 80.0]]), est),
+            float("inf"),
+        )
+
+        # 8. dispatcher validates exact last segment, ON/OFF payloads, and numeric/suspend bounds
+        disp = object.__new__(dispatcher_mod.Dispatcher)
+        disp.config = cfg
+        disp.config_updater = MagicMock()
+        disp._runtime_state = MagicMock()
+        disp.web_push_client = MagicMock()
+        disp.publish = MagicMock()
+        disp.comms = []
+        disp._camera_settings_handlers = {"detect": disp._on_detect_command}
+        disp._global_settings_handlers = {}
+        disp.onvif = MagicMock()
+        # Suffix like "asset" must NOT route to "set"
+        disp._receive("front_door/detect/asset", "OFF")
+        disp.config_updater.publish_update.assert_not_called()
+        # Invalid ON/OFF payload rejected
+        disp._on_detect_command("front_door", "INVALID")
+        disp.config_updater.publish_update.assert_not_called()
+        # Out-of-range threshold / contour_area / suspend rejected
+        disp._on_motion_threshold_command("front_door", 0)
+        disp._on_motion_threshold_command("front_door", 256)
+        disp._on_motion_contour_area_command("front_door", -1)
+        disp._on_motion_contour_area_command("front_door", 200000)
+        disp.config_updater.publish_update.assert_not_called()
+        disp._on_camera_notification_suspend("front_door", "999999")
+        disp.web_push_client.suspend_notifications.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

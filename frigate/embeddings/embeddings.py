@@ -341,7 +341,6 @@ class Embeddings:
             batch_size = 4
         else:
             batch_size = 32
-        current_page = 1
 
         totals.update(
             {
@@ -361,11 +360,16 @@ class Embeddings:
         # a single batch sends no progress, so the first message shows it nearly done
         totals["processed_objects"] = 0
 
-        events = (
-            Event.select()
-            .order_by(Event.start_time.desc())
-            .paginate(current_page, batch_size)
-        )
+        reindex_columns = (Event.id, Event.camera, Event.data, Event.thumbnail)
+        last_id: str | None = None
+
+        def _fetch_batch() -> list[Event]:
+            query = Event.select(*reindex_columns)
+            if last_id is not None:
+                query = query.where(Event.id > last_id)
+            return list(query.order_by(Event.id.asc()).limit(batch_size))
+
+        events = _fetch_batch()
 
         while events:
             event: Event
@@ -374,7 +378,7 @@ class Embeddings:
             for event in events:
                 totals["processed_objects"] += 1
 
-                if description := event.data.get("description", "").strip():
+                if description := (event.data or {}).get("description", "").strip():
                     batch_descs[event.id] = description
                     totals["descriptions"] += 1
 
@@ -409,13 +413,9 @@ class Embeddings:
 
             self.requestor.send_data(UPDATE_EMBEDDINGS_REINDEX_PROGRESS, totals)
 
-            # Move to the next page
-            current_page += 1
-            events = (
-                Event.select()
-                .order_by(Event.start_time.desc())
-                .paginate(current_page, batch_size)
-            )
+            # Move to the next batch via keyset cursor
+            last_id = events[-1].id
+            events = _fetch_batch()
 
         logger.info(
             "Embedded %d thumbnails and %d descriptions in %s seconds",

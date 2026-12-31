@@ -459,15 +459,18 @@ class TrackedObjectProcessor(threading.Thread):
             # only update ended review segments
             # manually updating a sub_label from the UI is only possible for ended tracked objects
             try:
-                review_segment = ReviewSegment.get(
-                    (
-                        SQL(
-                            "json_extract(data, '$.detections') LIKE ?",
-                            [f'%"{event_id}"%'],
-                        )
-                    )
+                review_clause = (
+                    (ReviewSegment.camera == event.camera)
                     & (ReviewSegment.end_time.is_null(False))
+                    & (ReviewSegment.end_time >= event.start_time)
+                    & SQL(
+                        "json_extract(data, '$.detections') LIKE ?",
+                        [f'%"{event_id}"%'],
+                    )
                 )
+                if event.end_time is not None:
+                    review_clause &= ReviewSegment.start_time <= event.end_time
+                review_segment = ReviewSegment.get(review_clause)
 
                 segment_data = review_segment.data
                 detection_ids = segment_data.get("detections", [])
@@ -625,7 +628,8 @@ class TrackedObjectProcessor(threading.Thread):
         )
 
         if source_type == "api":
-            self.ongoing_manual_events[event_id] = camera_name
+            if end_time is None:
+                self.ongoing_manual_events[event_id] = camera_name
             self.detection_publisher.publish(
                 (
                     camera_name,

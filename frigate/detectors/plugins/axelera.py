@@ -138,20 +138,44 @@ def is_url(value: str) -> bool:
     return value.startswith(("http://", "https://"))
 
 
+_MAX_ZIP_FILES = 1000
+_MAX_ZIP_TOTAL_BYTES = 1024 * 1024 * 1024
+
+
 def _extract_model_zip(zip_path: str, dest_dir: str) -> None:
     """Unpack a compiled-model zip into ``dest_dir`` (caller wipes it first)."""
+    dest_real = os.path.realpath(dest_dir)
     with zipfile.ZipFile(zip_path) as archive:
-        for member in archive.infolist():
+        members = archive.infolist()
+        if len(members) > _MAX_ZIP_FILES:
+            raise ValueError(
+                f"model archive exceeds max entry count ({_MAX_ZIP_FILES})"
+            )
+        total_written = 0
+        for member in members:
+            if (member.external_attr >> 16) & 0o170000 == 0o120000:
+                raise ValueError(
+                    f"model archive contains forbidden symlink: {member.filename}"
+                )
             if member.is_dir():
                 continue
-            target = os.path.realpath(os.path.join(dest_dir, member.filename))
-            if not target.startswith(os.path.realpath(dest_dir) + os.sep):
+            target = os.path.realpath(os.path.join(dest_real, member.filename))
+            if os.path.commonpath([dest_real, target]) != dest_real:
                 raise ValueError(
                     f"model archive member escapes target: {member.filename}"
                 )
             os.makedirs(os.path.dirname(target), exist_ok=True)
             with archive.open(member) as source, open(target, "wb") as out:
-                out.write(source.read())
+                while True:
+                    chunk = source.read(65536)
+                    if not chunk:
+                        break
+                    total_written += len(chunk)
+                    if total_written > _MAX_ZIP_TOTAL_BYTES:
+                        raise ValueError(
+                            f"model archive exceeds max decompressed size ({_MAX_ZIP_TOTAL_BYTES})"
+                        )
+                    out.write(chunk)
 
 
 def _resolve_model_json(path) -> str:

@@ -1220,10 +1220,15 @@ class RecordingExporter(threading.Thread):
                 thumb_path,
             ]
 
-            process = sp.run(
-                ffmpeg_cmd,
-                capture_output=True,
-            )
+            try:
+                process = sp.run(
+                    ffmpeg_cmd,
+                    capture_output=True,
+                    timeout=60,
+                )
+            except sp.TimeoutExpired:
+                logger.error("Timed out generating export thumbnail from preview")
+                return ""
 
             if process.returncode != 0:
                 logger.error(process.stderr)
@@ -1680,10 +1685,15 @@ def migrate_exports(ffmpeg: FfmpegConfig, camera_names: list[str]) -> None:
             thumb_path,
         ]
 
-        process = sp.run(
-            ffmpeg_cmd,
-            capture_output=True,
-        )
+        try:
+            process = sp.run(
+                ffmpeg_cmd,
+                capture_output=True,
+                timeout=60,
+            )
+        except sp.TimeoutExpired:
+            logger.error("Timed out generating export thumbnail for %s", video_path)
+            continue
 
         if process.returncode != 0:
             logger.error(process.stderr)

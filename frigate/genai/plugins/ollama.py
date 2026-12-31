@@ -603,7 +603,17 @@ class OllamaClient(GenAIClient):
                     timeout=self.timeout,
                     headers=self._auth_headers(),
                 )
-                response = await async_client.chat(**request_params)
+                try:
+                    response = await async_client.chat(**request_params)
+                finally:
+                    inner_client = getattr(async_client, "_client", None)
+                    aclose = getattr(inner_client, "aclose", None)
+                    if callable(aclose):
+                        import inspect
+
+                        close_res = aclose()
+                        if inspect.isawaitable(close_res):
+                            await close_res
                 result = self._message_from_response(response)
                 reasoning = result.get("reasoning")
                 if reasoning:
@@ -633,30 +643,40 @@ class OllamaClient(GenAIClient):
             reasoning_parts: list[str] = []
             final_message: dict[str, Any] | None = None
             final_chunk: Any = None
-            stream = await async_client.chat(**request_params)
-            async for chunk in stream:
-                if not chunk or "message" not in chunk:
-                    continue
-                msg = chunk.get("message", {})
-                reasoning_delta = msg.get("thinking") or ""
-                if reasoning_delta:
-                    reasoning_parts.append(reasoning_delta)
-                    yield ("reasoning_delta", reasoning_delta)
-                delta = msg.get("content") or ""
-                if delta:
-                    content_parts.append(delta)
-                    yield ("content_delta", delta)
-                if chunk.get("done"):
-                    final_chunk = chunk
-                    full_content = "".join(content_parts).strip() or None
-                    full_reasoning = "".join(reasoning_parts).strip() or None
-                    final_message = {
-                        "content": full_content,
-                        "reasoning": full_reasoning,
-                        "tool_calls": None,
-                        "finish_reason": "stop",
-                    }
-                    break
+            try:
+                stream = await async_client.chat(**request_params)
+                async for chunk in stream:
+                    if not chunk or "message" not in chunk:
+                        continue
+                    msg = chunk.get("message", {})
+                    reasoning_delta = msg.get("thinking") or ""
+                    if reasoning_delta:
+                        reasoning_parts.append(reasoning_delta)
+                        yield ("reasoning_delta", reasoning_delta)
+                    delta = msg.get("content") or ""
+                    if delta:
+                        content_parts.append(delta)
+                        yield ("content_delta", delta)
+                    if chunk.get("done"):
+                        final_chunk = chunk
+                        full_content = "".join(content_parts).strip() or None
+                        full_reasoning = "".join(reasoning_parts).strip() or None
+                        final_message = {
+                            "content": full_content,
+                            "reasoning": full_reasoning,
+                            "tool_calls": None,
+                            "finish_reason": "stop",
+                        }
+                        break
+            finally:
+                inner_client = getattr(async_client, "_client", None)
+                aclose = getattr(inner_client, "aclose", None)
+                if callable(aclose):
+                    import inspect
+
+                    close_res = aclose()
+                    if inspect.isawaitable(close_res):
+                        await close_res
 
             stats = _extract_ollama_stats(final_chunk)
             if stats is not None:

@@ -6,7 +6,6 @@ from typing import Any, cast
 
 import cv2
 import numpy as np
-from scipy.ndimage import gaussian_filter
 
 logger = logging.getLogger(__name__)
 
@@ -145,7 +144,12 @@ class StationaryMotionClassifier:
         crop_resized = cv2.resize(
             crop, (self.CROP_SIZE, self.CROP_SIZE), interpolation=cv2.INTER_AREA
         )
-        result = cast(np.ndarray[Any, Any], gaussian_filter(crop_resized, sigma=0.5))
+        result = cast(
+            np.ndarray[Any, Any],
+            cv2.GaussianBlur(
+                crop_resized, (5, 5), sigmaX=0.5, borderType=cv2.BORDER_REFLECT
+            ),
+        )
         logger.debug(
             "_extract_y_crop: box=%s clamped=(%d,%d,%d,%d) crop_shape=%s",
             box,

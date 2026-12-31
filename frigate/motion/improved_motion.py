@@ -2,7 +2,6 @@ import logging
 
 import cv2
 import numpy as np
-from scipy.ndimage import gaussian_filter
 
 from frigate.camera import PTZMetrics
 from frigate.config.config import RuntimeMotionConfig
@@ -88,9 +87,19 @@ class ImprovedMotionDetector(MotionDetector):
 
         # Improve contrast
         if self.config.improve_contrast:
-            min_value, max_value = np.percentile(resized_frame, (4, 96)).astype(
-                np.uint8
-            )
+            total_pixels = resized_frame.size
+            if total_pixels > 0:
+                hist = np.bincount(resized_frame.ravel(), minlength=256)
+                cdf = np.cumsum(hist)
+                low_target = 0.04 * (total_pixels - 1)
+                high_target = 0.96 * (total_pixels - 1)
+                min_value = int(np.searchsorted(cdf, low_target, side="right"))
+                max_value = int(np.searchsorted(cdf, high_target, side="right"))
+                min_value = min(min_value, 255)
+                max_value = min(max_value, 255)
+            else:
+                min_value = 0
+                max_value = 0
             # skip contrast calcs if the image is a single color
             if min_value < max_value:
                 # keep track of the last 50 contrast values
@@ -105,9 +114,7 @@ class ImprovedMotionDetector(MotionDetector):
                 avg_min, avg_max = np.mean(self.contrast_values, axis=0)
                 lut_key = (float(avg_min), float(avg_max))
                 if lut_key != self._contrast_lut_key or self._contrast_lut is None:
-                    vals = np.clip(
-                        np.arange(256, dtype=np.float64), avg_min, avg_max
-                    )
+                    vals = np.clip(np.arange(256, dtype=np.float64), avg_min, avg_max)
                     self._contrast_lut = (
                         ((vals - avg_min) / (avg_max - avg_min)) * 255
                     ).astype(np.uint8)
@@ -121,9 +128,12 @@ class ImprovedMotionDetector(MotionDetector):
         # mask frame
         # this has to come after contrast improvement
         # Setting masked pixels to zero, to match the average frame at startup
-        resized_frame[self.mask] = [0]
+        resized_frame = cv2.bitwise_and(resized_frame, self.mask_u8)
 
-        resized_frame = gaussian_filter(resized_frame, sigma=1, radius=self.blur_radius)
+        ksize = self.blur_radius * 2 + 1
+        resized_frame = cv2.GaussianBlur(
+            resized_frame, (ksize, ksize), sigmaX=1.0, borderType=cv2.BORDER_REFLECT
+        )
 
         if self.save_images:
             blurred_saved = resized_frame.copy()
@@ -273,6 +283,7 @@ class ImprovedMotionDetector(MotionDetector):
             interpolation=cv2.INTER_AREA,
         )
         self.mask = np.where(resized_mask == [0])
+        self.mask_u8 = (resized_mask != 0).astype(np.uint8) * 255
 
         # Reset motion detection state when mask changes
         # so motion detection can quickly recalibrate with the new mask

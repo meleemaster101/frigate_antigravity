@@ -206,6 +206,12 @@ class GenAIClient:
                     logger.error("Failed to parse review description JSON: %s", je)
                     return None
 
+                if not isinstance(raw, dict):
+                    logger.error(
+                        "Failed to parse review description JSON: expected object"
+                    )
+                    return None
+
                 # model_construct skips validation, so non-finite numbers that
                 # the validated path would have rejected have to be caught here
                 if has_non_finite_number(raw):

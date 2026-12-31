@@ -776,9 +776,11 @@ def collect_object_classification_examples(
     """
     model_name = model_name.strip()
 
-    # Step 1: Query events for the specified label and cameras
+    # Step 1: Query events for the specified label and cameras (omit thumbnail blobs)
     events = list(
-        Event.select().where(Event.label == label).order_by(Event.start_time.asc())
+        Event.select(Event.id, Event.camera, Event.start_time, Event.data)
+        .where(Event.label == label)
+        .order_by(Event.start_time.asc())
     )
 
     if not events:
@@ -856,7 +858,8 @@ def _select_balanced_events(
         selected.extend(random.sample(candidate_pool, sample_size))
 
     if len(selected) < target_count:
-        remaining = [e for e in events if e not in selected]
+        selected_ids = {e.id for e in selected}
+        remaining = [e for e in events if e.id not in selected_ids]
         needed = target_count - len(selected)
         if len(remaining) > needed:
             selected.extend(random.sample(remaining, needed))
@@ -941,6 +944,15 @@ def _load_event_classification_crop(event: Event) -> np.ndarray | None:
                         return cropped
 
     thumbnail_bytes = get_event_thumbnail_bytes(event)
+    if not thumbnail_bytes and not getattr(event, "thumbnail", None):
+        try:
+            import base64
+
+            row = Event.select(Event.thumbnail).where(Event.id == event.id).first()
+            if row and row.thumbnail:
+                thumbnail_bytes = base64.b64decode(row.thumbnail) or None
+        except Exception:
+            thumbnail_bytes = None
     if not thumbnail_bytes:
         return None
 

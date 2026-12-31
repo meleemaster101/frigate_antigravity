@@ -2,7 +2,6 @@ import logging
 import os
 import subprocess
 import threading
-import urllib.request
 from functools import partial
 from typing import Literal
 
@@ -112,6 +111,7 @@ def detect_hailo_arch():
             [find_tool("hailortcli"), "fw-control", "identify"],
             capture_output=True,
             text=True,
+            timeout=15,
         )
         if result.returncode != 0:
             logger.error(f"Inference error: {result.stderr}")
@@ -357,10 +357,14 @@ class HailoDetector(DetectionApi):
 
     @staticmethod
     def download_model(url: str, destination: str):
+        from frigate.util.downloader import ModelDownloader
+
+        if not url.startswith("https://"):
+            raise ValueError(f"Refusing insecure Hailo model URL: {url}")
         if not url.endswith(".hef"):
             raise ValueError("Invalid model URL. Only .hef files are supported.")
         try:
-            urllib.request.urlretrieve(url, destination)
+            ModelDownloader.download_from_url(url, destination)
             logger.debug(f"Downloaded model to {destination}")
         except Exception as e:
             raise RuntimeError(f"Failed to download model from {url}: {str(e)}") from e

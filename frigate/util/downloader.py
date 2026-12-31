@@ -123,10 +123,15 @@ class ModelDownloader:
 
     @staticmethod
     def download_from_url(url: str, save_path: str, silent: bool = False) -> Path:
-        temporary_filename = Path(save_path).with_name(
-            os.path.basename(save_path) + ".part"
-        )
-        temporary_filename.parent.mkdir(parents=True, exist_ok=True)
+        import tempfile
+
+        max_download_bytes = 2 * 1024 * 1024 * 1024
+        if not url.startswith(("https://", "http://")):
+            raise ValueError(f"Unsupported model download URL scheme: {url}")
+
+        target_path = Path(save_path)
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: str | None = None
 
         if not silent:
             logger.info(f"Downloading model file from: {url}")
@@ -136,15 +141,35 @@ class ModelDownloader:
                 url, stream=True, allow_redirects=True, timeout=DOWNLOAD_TIMEOUT
             ) as r:
                 r.raise_for_status()
-                with open(temporary_filename, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=8192):
+                fd, tmp_path = tempfile.mkstemp(
+                    dir=str(target_path.parent),
+                    prefix=f".{target_path.name}.",
+                    suffix=".part",
+                )
+                total = 0
+                with os.fdopen(fd, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > max_download_bytes:
+                            raise ValueError(
+                                f"Downloaded model exceeds {max_download_bytes} bytes"
+                            )
                         f.write(chunk)
 
-            temporary_filename.rename(save_path)
+            os.replace(tmp_path, save_path)
+            tmp_path = None
         except Exception as e:
             logger.error(f"Error downloading model: {str(e)}")
             last_download_error[save_path] = _first_line(e)
             raise
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
         if not silent:
             logger.info(f"Downloading complete: {url}")

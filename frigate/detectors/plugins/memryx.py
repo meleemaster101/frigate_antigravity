@@ -30,10 +30,20 @@ from frigate.util.runtime_deps import (
 logger = logging.getLogger(__name__)
 
 
+_MAX_ZIP_FILES = 1000
+_MAX_ZIP_TOTAL_BYTES = 1024 * 1024 * 1024
+
+
 def _safe_extract_zip(zip_ref: zipfile.ZipFile, dest_dir: str) -> None:
-    """Validate archive members stay within dest_dir and contain no symlinks before extracting."""
+    """Validate archive members stay within dest_dir, contain no symlinks, and stay within size/count caps."""
     dest_real = os.path.realpath(dest_dir)
-    for member in zip_ref.infolist():
+    members = zip_ref.infolist()
+    if len(members) > _MAX_ZIP_FILES:
+        raise ValueError(
+            f"Refusing to extract zip with more than {_MAX_ZIP_FILES} entries"
+        )
+    total_written = 0
+    for member in members:
         if (member.external_attr >> 16) & 0o170000 == 0o120000:
             raise ValueError(f"Refusing to extract symlink from zip: {member.filename}")
         target = os.path.realpath(os.path.join(dest_real, member.filename))
@@ -41,7 +51,21 @@ def _safe_extract_zip(zip_ref: zipfile.ZipFile, dest_dir: str) -> None:
             raise ValueError(
                 f"Refusing to extract path outside destination: {member.filename}"
             )
-    zip_ref.extractall(dest_dir)
+        if member.is_dir():
+            os.makedirs(target, exist_ok=True)
+            continue
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with zip_ref.open(member) as source, open(target, "wb") as out:
+            while True:
+                chunk = source.read(65536)
+                if not chunk:
+                    break
+                total_written += len(chunk)
+                if total_written > _MAX_ZIP_TOTAL_BYTES:
+                    raise ValueError(
+                        f"Refusing to extract zip exceeding {_MAX_ZIP_TOTAL_BYTES} bytes"
+                    )
+                out.write(chunk)
 
 
 DETECTOR_KEY = "memryx"
@@ -494,7 +518,7 @@ class MemryXDetector(DetectionApi):
             connection_id = self.capture_id_queue.get(
                 block=True, timeout=1.0
             )  # Get the corresponding connection ID
-            detections = self.output_queue.get()  # Get detections from MemryX
+            detections = self.output_queue.get(timeout=5)  # Get detections from MemryX
 
             return connection_id, detections
 

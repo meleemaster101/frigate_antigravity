@@ -15,7 +15,6 @@ from typing import Any
 
 import numpy as np
 import psutil
-from peewee import fn
 
 from frigate.comms.detections_updater import DetectionSubscriber, DetectionTypeEnum
 from frigate.comms.inter_process import InterProcessRequestor
@@ -221,11 +220,13 @@ class RecordingMaintainer(threading.Thread):
 
         if key not in self.last_segment_end:
             last_db_end = (
-                Recordings.select(fn.MAX(Recordings.end_time))
+                Recordings.select(Recordings.end_time)
                 .where(
                     Recordings.camera == camera,
                     Recordings.stream_type == stream_type,
                 )
+                .order_by(Recordings.start_time.desc())
+                .limit(1)
                 .scalar()
             )
             # the 0.0 sentinel keeps the seed query from repeating
@@ -1062,12 +1063,21 @@ class RecordingMaintainer(threading.Thread):
                     stderr=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.DEVNULL,
                 )
-                await p.wait()
+                try:
+                    _, stderr_bytes = await asyncio.wait_for(
+                        p.communicate(), timeout=60
+                    )
+                except TimeoutError:
+                    logger.error(f"Timed out converting {cache_path} to {file_path}")
+                    p.kill()
+                    await p.wait()
+                    Path(file_path).unlink(missing_ok=True)
+                    return None
 
                 if p.returncode != 0:
                     logger.error(f"Unable to convert {cache_path} to {file_path}")
-                    if p.stderr:
-                        logger.error((await p.stderr.read()).decode("ascii"))
+                    if stderr_bytes:
+                        logger.error(stderr_bytes.decode("utf-8", errors="replace"))
                     Path(file_path).unlink(missing_ok=True)
                     return None
                 else:

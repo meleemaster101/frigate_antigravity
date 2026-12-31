@@ -87,6 +87,22 @@ def inject_progress_flags(cmd: list[str]) -> list[str]:
     return cmd[:-1] + ["-progress", "pipe:2", "-nostats", cmd[-1]]
 
 
+_PROGRESS_PREFIXES = (
+    "frame=",
+    "fps=",
+    "stream_",
+    "bitrate=",
+    "total_size=",
+    "out_time_us=",
+    "out_time_ms=",
+    "out_time=",
+    "dup_frames=",
+    "drop_frames=",
+    "speed=",
+    "progress=",
+)
+
+
 def run_ffmpeg_with_progress(
     cmd: list[str],
     *,
@@ -95,6 +111,7 @@ def run_ffmpeg_with_progress(
     stdin_payload: str | None = None,
     process_started: Callable[[sp.Popen], None] | None = None,
     use_low_priority: bool = True,
+    timeout: float | None = 3600,
 ) -> tuple[int, str]:
     """Run an ffmpeg command, streaming progress via `-progress pipe:2`.
 
@@ -111,11 +128,16 @@ def run_ffmpeg_with_progress(
             once spawned — lets callers store the ref for cancellation.
         use_low_priority: When True, prepend `nice -n PROCESS_PRIORITY_LOW`
             so concat doesn't starve detection.
+        timeout: Optional max wall-clock runtime in seconds before the
+            subprocess is terminated/killed.
 
     Returns:
         Tuple of `(returncode, captured_stderr)`. Stdout is left attached
         to the parent process to avoid buffer-full deadlocks.
     """
+    import threading
+    from collections import deque
+
     full_cmd = inject_progress_flags(cmd)
     if use_low_priority:
         full_cmd = ["nice", "-n", str(PROCESS_PRIORITY_LOW)] + full_cmd
@@ -144,50 +166,91 @@ def run_ffmpeg_with_progress(
         except Exception:
             logger.exception("FFmpeg process_started callback failed")
 
-    if stdin_payload is not None and proc.stdin is not None:
-        try:
-            proc.stdin.write(stdin_payload)
-        except (BrokenPipeError, OSError):
-            pass
-        finally:
+    timed_out = threading.Event()
+    watchdog: threading.Timer | None = None
+
+    def _on_timeout() -> None:
+        timed_out.set()
+        if proc.poll() is None:
             try:
-                proc.stdin.close()
-            except (BrokenPipeError, OSError):
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except sp.TimeoutExpired:
+                    proc.kill()
+            except Exception:
                 pass
 
-    captured: list[str] = []
-    if proc.stderr is not None:
-        try:
-            for raw_line in proc.stderr:
-                captured.append(raw_line)
-                line = raw_line.strip()
-                if not line:
-                    continue
-                if line.startswith("out_time_us="):
-                    if expected_duration_seconds <= 0:
-                        continue
-                    try:
-                        out_time_us = int(line.split("=", 1)[1])
-                    except (ValueError, IndexError):
-                        continue
-                    if out_time_us < 0:
-                        continue
-                    out_seconds = out_time_us / 1_000_000.0
-                    emit((out_seconds / expected_duration_seconds) * 100.0)
-                elif line == "progress=end":
-                    emit(100.0)
-                    break
-        except Exception:
-            logger.exception("Failed reading FFmpeg progress stream")
+    if timeout is not None and timeout > 0:
+        watchdog = threading.Timer(timeout, _on_timeout)
+        watchdog.daemon = True
+        watchdog.start()
 
-    proc.wait()
+    stdin_thread: threading.Thread | None = None
+    if stdin_payload is not None and proc.stdin is not None:
 
-    if proc.stderr is not None:
-        try:
-            remaining = proc.stderr.read()
-            if remaining:
-                captured.append(remaining)
-        except Exception:
-            pass
+        def _write_stdin() -> None:
+            try:
+                proc.stdin.write(stdin_payload)
+            except (BrokenPipeError, OSError):
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except (BrokenPipeError, OSError):
+                    pass
+
+        stdin_thread = threading.Thread(
+            target=_write_stdin, name="ffmpeg_stdin_writer", daemon=True
+        )
+        stdin_thread.start()
+
+    captured: deque[str] = deque(maxlen=500)
+    try:
+        if proc.stderr is not None:
+            try:
+                for raw_line in proc.stderr:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    if not line.startswith(_PROGRESS_PREFIXES):
+                        captured.append(raw_line)
+                    if line.startswith("out_time_us="):
+                        if expected_duration_seconds <= 0:
+                            continue
+                        try:
+                            out_time_us = int(line.split("=", 1)[1])
+                        except (ValueError, IndexError):
+                            continue
+                        if out_time_us < 0:
+                            continue
+                        out_seconds = out_time_us / 1_000_000.0
+                        emit((out_seconds / expected_duration_seconds) * 100.0)
+                    elif line == "progress=end":
+                        emit(100.0)
+                        break
+            except Exception:
+                logger.exception("Failed reading FFmpeg progress stream")
+
+        proc.wait()
+
+        if proc.stderr is not None:
+            try:
+                remaining = proc.stderr.read()
+                if remaining:
+                    for rem_line in remaining.splitlines(keepends=True):
+                        if not rem_line.strip().startswith(_PROGRESS_PREFIXES):
+                            captured.append(rem_line)
+            except Exception:
+                pass
+    finally:
+        if watchdog is not None:
+            watchdog.cancel()
+        if stdin_thread is not None:
+            stdin_thread.join(timeout=1.0)
+
+    if timed_out.is_set():
+        captured.append(f"FFmpeg timed out after {timeout}s\n")
+        return proc.returncode if proc.returncode else -1, "".join(captured)
 
     return proc.returncode or 0, "".join(captured)

@@ -8,10 +8,20 @@ from typing import Any
 
 import zmq
 
+from frigate.comms.ipc_util import resolve_ipc_socket_path
+
 logger = logging.getLogger(__name__)
 
+_DEFAULT_SOCKET_REP_REQ = "ipc:///tmp/cache/embeddings"
+SOCKET_REP_REQ = _DEFAULT_SOCKET_REP_REQ
+_REQ_RCVTIMEO_MS = 30000
+_REQ_SNDTIMEO_MS = 5000
 
-SOCKET_REP_REQ = "ipc:///tmp/cache/embeddings"
+
+def _socket_path() -> str:
+    return resolve_ipc_socket_path(
+        SOCKET_REP_REQ, _DEFAULT_SOCKET_REP_REQ, "embeddings"
+    )
 
 
 class EmbeddingsRequestEnum(Enum):
@@ -40,7 +50,7 @@ class EmbeddingsResponder:
     def __init__(self) -> None:
         self.context = zmq.Context()
         self.socket = self.context.socket(zmq.REP)
-        self.socket.bind(SOCKET_REP_REQ)
+        self.socket.bind(_socket_path())
 
     def check_for_request(self, process: Callable) -> None:
         while True:  # load all messages that are queued
@@ -51,26 +61,40 @@ class EmbeddingsResponder:
 
             try:
                 raw = self.socket.recv_json(flags=zmq.NOBLOCK)
+            except zmq.Again:
+                break
+            except zmq.ZMQError:
+                break
+            except Exception:
+                logger.exception("Error decoding embeddings IPC JSON message")
+                try:
+                    self.socket.send_json([])
+                except zmq.ZMQError:
+                    break
+                continue
 
-                if isinstance(raw, list):
-                    (topic, value) = raw
+            response: Any = None
+            try:
+                if isinstance(raw, list) and len(raw) == 2:
+                    topic, value = raw
                     response = process(topic, value)
                 else:
-                    logging.warning(
-                        f"Received unexpected data type in ZMQ recv_json: {type(raw)}"
+                    logger.warning(
+                        "Received unexpected payload in embeddings ZMQ recv_json: %s",
+                        type(raw),
                     )
-                    response = None
+            except Exception:
+                logger.exception("Error handling embeddings IPC message")
+                response = None
 
-                if response is not None:
-                    self.socket.send_json(response)
-                else:
-                    self.socket.send_json([])
+            try:
+                self.socket.send_json(response if response is not None else [])
             except zmq.ZMQError:
                 break
 
     def stop(self) -> None:
-        self.socket.close()
-        self.context.destroy()
+        self.socket.close(linger=0)
+        self.context.destroy(linger=0)
 
 
 class EmbeddingsRequestor:
@@ -78,9 +102,24 @@ class EmbeddingsRequestor:
 
     def __init__(self) -> None:
         self.context = zmq.Context()
-        self.socket = self.context.socket(zmq.REQ)
-        self.socket.connect(SOCKET_REP_REQ)
         self.lock = threading.Lock()
+        self._address = _socket_path()
+        self.socket = self._create_socket()
+
+    def _create_socket(self) -> zmq.Socket:
+        sock = self.context.socket(zmq.REQ)
+        sock.setsockopt(zmq.RCVTIMEO, _REQ_RCVTIMEO_MS)
+        sock.setsockopt(zmq.SNDTIMEO, _REQ_SNDTIMEO_MS)
+        sock.setsockopt(zmq.LINGER, 0)
+        sock.connect(self._address)
+        return sock
+
+    def _reconnect(self) -> None:
+        try:
+            self.socket.close(linger=0)
+        except zmq.ZMQError:
+            pass
+        self.socket = self._create_socket()
 
     def send_data(self, topic: str, data: Any) -> Any:
         """Sends data and then waits for reply."""
@@ -92,10 +131,11 @@ class EmbeddingsRequestor:
             self.socket.send_json((topic, data))
             return self.socket.recv_json()
         except zmq.ZMQError:
+            self._reconnect()
             return ""
         finally:
             self.lock.release()
 
     def stop(self) -> None:
-        self.socket.close()
-        self.context.destroy()
+        self.socket.close(linger=0)
+        self.context.destroy(linger=0)

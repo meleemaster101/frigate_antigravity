@@ -107,20 +107,25 @@ def ensure_torch_dependencies() -> bool:
     except ImportError:
         logger.info("PyTorch not found, attempting to install...")
 
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "pip",
-                "install",
-                "--break-system-packages",
-                "setuptools<81",
-                "torch",
-                "torchvision",
-            ],
-            capture_output=True,
-            text=True,
-        )
+        try:
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pip",
+                    "install",
+                    "--break-system-packages",
+                    "setuptools<81",
+                    "torch",
+                    "torchvision",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+        except subprocess.TimeoutExpired:
+            logger.error("Timed out installing PyTorch dependencies")
+            return False
 
         if result.returncode != 0:
             logger.error("Failed to install PyTorch:\n%s", result.stderr[-4000:])

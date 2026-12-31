@@ -1,7 +1,6 @@
 import logging
 import os.path
 import re
-import urllib.request
 from typing import ClassVar, Literal
 
 import cv2
@@ -178,14 +177,19 @@ class Rknn(DetectionApi):
         return model_props
 
     def download_model(self, filename):
+        from frigate.util.downloader import ModelDownloader
+
         if not os.path.isdir(model_cache_dir):
             os.mkdir(model_cache_dir)
 
         GITHUB_ENDPOINT = os.environ.get("GITHUB_ENDPOINT", "https://github.com")
-        urllib.request.urlretrieve(
-            f"{GITHUB_ENDPOINT}/MarcA711/rknn-models/releases/download/v2.3.2-2/{filename}",
-            model_cache_dir + filename,
+        url = (
+            f"{GITHUB_ENDPOINT}/MarcA711/rknn-models/releases/download/"
+            f"v2.3.2-2/{filename}"
         )
+        if not url.startswith("https://"):
+            raise ValueError(f"Refusing insecure RKNN model URL: {url}")
+        ModelDownloader.download_from_url(url, os.path.join(model_cache_dir, filename))
 
     def post_process_yolonas(self, output: list[np.ndarray]):
         """

@@ -192,21 +192,25 @@ class FFMpegConverter(threading.Thread):
         if os.path.exists(BIRDSEYE_PIPE):
             os.remove(BIRDSEYE_PIPE)
 
-        os.mkfifo(BIRDSEYE_PIPE, mode=0o777)
+        os.mkfifo(BIRDSEYE_PIPE, mode=0o640)
         stdin = os.open(BIRDSEYE_PIPE, os.O_RDONLY | os.O_NONBLOCK)
-        self.bd_pipe = os.open(BIRDSEYE_PIPE, os.O_WRONLY)
-        os.close(stdin)
+        try:
+            self.bd_pipe = os.open(BIRDSEYE_PIPE, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError:
+            self.bd_pipe = None
+        finally:
+            os.close(stdin)
         self.reading_birdseye = False
 
     def __write(self, b: bytes) -> None:
         assert self.process.stdin is not None
         self.process.stdin.write(b)
 
-        if self.bd_pipe:
+        if self.bd_pipe is not None:
             try:
                 os.write(self.bd_pipe, b)
                 self.reading_birdseye = True
-            except BrokenPipeError:
+            except (BrokenPipeError, BlockingIOError):
                 if self.reading_birdseye:
                     # we know the pipe was being read from and now it is not
                     # so we should recreate the pipe to ensure no partially-read
@@ -216,6 +220,8 @@ class FFMpegConverter(threading.Thread):
                     )
                     self.recreate_birdseye_pipe()
 
+                return
+            except OSError:
                 return
 
     def read(self, length: int) -> Any:

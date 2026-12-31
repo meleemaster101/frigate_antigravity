@@ -198,28 +198,53 @@ class ModelConfig(BaseModel):
         self.path = safe_model_path
         model_info_path = f"{self.path}.json"
 
-        # download the model if it doesn't exist
         if not os.path.isfile(self.path):
+            import tempfile
+
+            tmp_path: str | None = None
+            max_model_bytes = 2 * 1024 * 1024 * 1024
             try:
                 download_url = plus_api.get_model_download_url(model_id)
-                r = requests.get(download_url, timeout=(10, 120))
+                if not download_url.startswith("https://"):
+                    raise ValueError(
+                        f"Refusing insecure Frigate+ model download URL for {model_id}"
+                    )
+                with requests.get(download_url, stream=True, timeout=(10, 120)) as r:
+                    # an error body written here would be mistaken for the model on
+                    # every later start, since only the file's existence is checked
+                    if not r.ok:
+                        raise ValueError(
+                            f"Unable to download model {model_id} from Frigate+ "
+                            f"(HTTP {r.status_code})"
+                        )
+                    fd, tmp_path = tempfile.mkstemp(
+                        dir=MODEL_CACHE_DIR, prefix=f".{model_id}.", suffix=".part"
+                    )
+                    total = 0
+                    with os.fdopen(fd, "wb") as f:
+                        for chunk in r.iter_content(chunk_size=65536):
+                            if not chunk:
+                                continue
+                            total += len(chunk)
+                            if total > max_model_bytes:
+                                raise ValueError(
+                                    f"Frigate+ model {model_id} exceeds size limit"
+                                )
+                            f.write(chunk)
+                os.replace(tmp_path, self.path)
+                tmp_path = None
             except requests.exceptions.ConnectionError as e:
                 raise ValueError(
                     f"Unable to connect to Frigate+ to download model {model_id}"
                 ) from e
             except PlusRateLimitError as e:
                 raise ValueError(_rate_limited_message(model_id, e)) from e
-
-            # an error body written here would be mistaken for the model on
-            # every later start, since only the file's existence is checked
-            if not r.ok:
-                raise ValueError(
-                    f"Unable to download model {model_id} from Frigate+ "
-                    f"(HTTP {r.status_code})"
-                )
-
-            with open(self.path, "wb") as f:
-                f.write(r.content)
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
 
         # download the model info if it doesn't exist
         if not os.path.isfile(model_info_path):

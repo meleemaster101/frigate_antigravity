@@ -1643,6 +1643,7 @@ async def analyze_record_keyframes(
     except TimeoutError:
         logger.warning("Keyframe probe timed out for record stream")
         proc.kill()
+        await proc.wait()
         return classify_keyframe_gaps([], segment_time)
     except OSError as err:
         logger.error("Keyframe probe failed: %s", err)
@@ -1666,7 +1667,13 @@ def vainfo_hwaccel(device_name: str | None = None) -> sp.CompletedProcess:
 
         cmd = ["vainfo", "--display", "drm", "--device", device_path]
 
-    return sp.run(cmd, capture_output=True)
+    try:
+        return sp.run(cmd, capture_output=True, timeout=15)
+    except sp.TimeoutExpired:
+        logger.warning("vainfo command timed out: %s", cmd)
+        return sp.CompletedProcess(
+            cmd, returncode=1, stdout=b"", stderr=b"vainfo timed out"
+        )
 
 
 def get_nvidia_driver_info() -> dict[str, Any]:

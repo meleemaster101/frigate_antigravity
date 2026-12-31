@@ -259,6 +259,16 @@ class OutputProcess(FrigateProcess):
             if CameraConfigUpdateEnum.remove in updates:
                 for camera in updates["remove"]:
                     frame_manager.close_camera(camera)
+                    cam_jsmpeg = jsmpeg_cameras.pop(camera, None)
+                    if cam_jsmpeg is not None:
+                        cam_jsmpeg.stop()
+                    recorder = preview_recorders.pop(camera, None)
+                    if recorder is not None:
+                        recorder.stop()
+                    preview_write_times.pop(camera, None)
+                    failed_frame_requests.pop(camera, None)
+                    if birdseye is not None:
+                        birdseye.remove_camera(camera)
 
             _result = detection_subscriber.check_for_update(timeout=1)
             if _result is None:
@@ -325,7 +335,7 @@ class OutputProcess(FrigateProcess):
             # send camera frame to ffmpeg process if websockets are connected
             if any(
                 not ws.terminated
-                and ws.environ["PATH_INFO"].endswith(camera)
+                and ws.environ.get("PATH_INFO") == f"/{camera}"
                 and ws_has_camera_access(ws, camera, self.config)
                 for ws in websockets
             ):
@@ -340,7 +350,7 @@ class OutputProcess(FrigateProcess):
                     self.config.birdseye.restream
                     or any(
                         not ws.terminated
-                        and ws.environ["PATH_INFO"].endswith("birdseye")
+                        and ws.environ.get("PATH_INFO") == "/birdseye"
                         and ws_has_camera_access(ws, "birdseye", self.config)
                         for ws in websockets
                     )

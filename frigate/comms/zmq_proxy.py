@@ -6,10 +6,21 @@ from typing import Generic, TypeVar
 
 import zmq
 
+from frigate.comms.ipc_util import resolve_ipc_socket_path
 from frigate.const import FAST_QUEUE_TIMEOUT
 
-SOCKET_PUB = "ipc:///tmp/cache/proxy_pub"
-SOCKET_SUB = "ipc:///tmp/cache/proxy_sub"
+_DEFAULT_SOCKET_PUB = "ipc:///tmp/cache/proxy_pub"
+_DEFAULT_SOCKET_SUB = "ipc:///tmp/cache/proxy_sub"
+SOCKET_PUB = _DEFAULT_SOCKET_PUB
+SOCKET_SUB = _DEFAULT_SOCKET_SUB
+
+
+def _pub_socket_path() -> str:
+    return resolve_ipc_socket_path(SOCKET_PUB, _DEFAULT_SOCKET_PUB, "proxy_pub")
+
+
+def _sub_socket_path() -> str:
+    return resolve_ipc_socket_path(SOCKET_SUB, _DEFAULT_SOCKET_SUB, "proxy_sub")
 
 
 class ZmqProxyRunner(threading.Thread):
@@ -20,9 +31,9 @@ class ZmqProxyRunner(threading.Thread):
     def run(self) -> None:
         """Run the proxy."""
         incoming = self.context.socket(zmq.XSUB)
-        incoming.bind(SOCKET_PUB)
+        incoming.bind(_pub_socket_path())
         outgoing = self.context.socket(zmq.XPUB)
-        outgoing.bind(SOCKET_SUB)
+        outgoing.bind(_sub_socket_path())
 
         # Blocking: This will unblock (via exception) when we destroy the context
         # The incoming and outgoing sockets will be closed automatically
@@ -59,7 +70,7 @@ class Publisher(Generic[T]):
         self.topic = f"{self.topic_base}{topic}"
         self.context = zmq.Context()
         self.socket = self.context.socket(zmq.PUB)
-        self.socket.connect(SOCKET_PUB)
+        self.socket.connect(_pub_socket_path())
 
     def publish(self, payload: T, sub_topic: str = "") -> None:
         """Publish message."""
@@ -80,7 +91,7 @@ class Subscriber(Generic[T]):
         self.context = zmq.Context()
         self.socket = self.context.socket(zmq.SUB)
         self.socket.setsockopt_string(zmq.SUBSCRIBE, self.topic)
-        self.socket.connect(SOCKET_SUB)
+        self.socket.connect(_sub_socket_path())
 
     def check_for_update(self, timeout: float | None = FAST_QUEUE_TIMEOUT) -> T | None:
         """Returns message or None if no update."""
