@@ -558,6 +558,12 @@ def _content_disposition(filename: str, ascii_fallback: str) -> str:
     every current browser prefers.
     """
     ascii_name = filename if filename.isascii() else ascii_fallback
+    ascii_name = (
+        ascii_name.replace("\r", "")
+        .replace("\n", "")
+        .replace('"', "")
+        .replace("\\", "")
+    )
 
     return (
         f'attachment; filename="{ascii_name}"; '
@@ -577,7 +583,11 @@ def download_export_case(
     allowed_cameras: list[str] = Depends(get_allowed_cameras_for_filter),
 ):
     try:
-        case = ExportCase.get(ExportCase.id == case_id)
+        case = (
+            _visible_export_cases(request, allowed_cameras)
+            .where(ExportCase.id == case_id)
+            .get()
+        )
     except DoesNotExist:
         return JSONResponse(
             content={"success": False, "message": "Export case not found"},
@@ -760,6 +770,7 @@ def export_recordings_batch(
     # session or a crafted request — reject loudly rather than silently
     # dropping items.
     allowed_camera_set = set(allowed_cameras)
+    is_admin = current_user["role"] == "admin"
     for item in body.items:
         if item.camera not in allowed_camera_set:
             return JSONResponse(
@@ -768,6 +779,14 @@ def export_recordings_batch(
                     "message": f"Cannot export from {item.camera}: access denied",
                 },
                 status_code=403,
+            )
+        if not is_admin and (item.end_time - item.start_time) > 24 * 3600:
+            return JSONResponse(
+                content={
+                    "success": False,
+                    "message": "Export duration cannot exceed 24 hours for non-admin users.",
+                },
+                status_code=400,
             )
 
     # Sanitize each item's image_path up front. A bad path in any item
@@ -1307,9 +1326,10 @@ def _get_files_in_use() -> set[str]:
     description="Deletes one or more exports by ID. All IDs must exist and none can be in-progress.",
 )
 def bulk_delete_exports(body: ExportBulkDeleteBody):
-    exports = list(Export.select().where(Export.id << body.ids))
+    unique_ids = list(dict.fromkeys(body.ids))
+    exports = list(Export.select().where(Export.id << unique_ids))
 
-    if len(exports) != len(body.ids):
+    if len(exports) != len(unique_ids):
         return JSONResponse(
             content={"success": False, "message": "One or more exports not found."},
             status_code=404,
@@ -1328,11 +1348,19 @@ def bulk_delete_exports(body: ExportBulkDeleteBody):
             )
 
     for export in exports:
-        Path(export.video_path).unlink(missing_ok=True)
+        try:
+            Path(export.video_path).unlink(missing_ok=True)
+        except OSError as e:
+            logger.error("Failed to delete export video %s: %s", export.video_path, e)
         if export.thumb_path:
-            Path(export.thumb_path).unlink(missing_ok=True)
+            try:
+                Path(export.thumb_path).unlink(missing_ok=True)
+            except OSError as e:
+                logger.error(
+                    "Failed to delete export thumbnail %s: %s", export.thumb_path, e
+                )
 
-    Export.delete().where(Export.id << body.ids).execute()
+    Export.delete().where(Export.id << unique_ids).execute()
 
     return JSONResponse(
         content={
@@ -1351,9 +1379,10 @@ def bulk_delete_exports(body: ExportBulkDeleteBody):
     description="Assigns or unassigns one or more exports to/from a case. All IDs must exist.",
 )
 def bulk_reassign_exports(body: ExportBulkReassignBody):
-    exports = list(Export.select().where(Export.id << body.ids))
+    unique_ids = list(dict.fromkeys(body.ids))
+    exports = list(Export.select().where(Export.id << unique_ids))
 
-    if len(exports) != len(body.ids):
+    if len(exports) != len(unique_ids):
         return JSONResponse(
             content={"success": False, "message": "One or more exports not found."},
             status_code=404,
@@ -1369,7 +1398,7 @@ def bulk_reassign_exports(body: ExportBulkReassignBody):
             )
 
     Export.update(export_case=body.export_case_id).where(
-        Export.id << body.ids
+        Export.id << unique_ids
     ).execute()
 
     return JSONResponse(

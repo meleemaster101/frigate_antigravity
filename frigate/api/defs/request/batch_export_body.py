@@ -1,3 +1,5 @@
+import math
+
 from pydantic import BaseModel, Field, model_validator
 
 from frigate.record.export import ExportStreamEnum
@@ -69,6 +71,8 @@ class BatchExportBody(BaseModel):
     @model_validator(mode="after")
     def validate_case_target(self) -> "BatchExportBody":
         for item in self.items:
+            if not math.isfinite(item.start_time) or not math.isfinite(item.end_time):
+                raise ValueError("start_time and end_time must be finite timestamps")
             if item.end_time <= item.start_time:
                 raise ValueError("end_time must be after start_time")
 

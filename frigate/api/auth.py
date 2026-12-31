@@ -1606,6 +1606,37 @@ def delete_user(request: Request, username: str):
     return JSONResponse(content={"success": True})
 
 
+async def _verify_authenticated_password(
+    request: Request, username: str, password: str, password_hash: str
+) -> JSONResponse | None:
+    """Atomically throttle and verify a user's current password on sensitive routes."""
+    remote_addr = get_remote_addr(request)
+    attempt_key = f"{username}|{remote_addr}"
+    now = time.time()
+
+    if not password_attempts.try_acquire(attempt_key, now):
+        return JSONResponse(
+            content={"message": "Too many failed password attempts. Try again later."},
+            status_code=429,
+        )
+    if not account_password_attempts.try_acquire(username, now):
+        password_attempts.release_one(attempt_key, now)
+        return JSONResponse(
+            content={"message": "Too many failed password attempts. Try again later."},
+            status_code=429,
+        )
+
+    password_ok = await asyncio.to_thread(verify_password, password, password_hash)
+    if not password_ok:
+        return JSONResponse(
+            content={"message": "Current password is incorrect"}, status_code=401
+        )
+
+    password_attempts.reset(attempt_key)
+    account_password_attempts.reset(username)
+    return None
+
+
 @router.put(
     "/users/{username}/password",
     dependencies=[Depends(allow_any_authenticated())],
@@ -1659,31 +1690,16 @@ async def update_password(
     )
 
     if need_old_password:
-        remote_addr = get_remote_addr(request)
-        attempt_key = f"{username}|{remote_addr}"
-        now = time.time()
-        if password_attempts.is_locked(attempt_key, now):
-            return JSONResponse(
-                content={
-                    "message": "Too many failed password attempts. Try again later."
-                },
-                status_code=429,
-            )
         if not body.old_password:
             return JSONResponse(
                 content={"message": "Current password is required"},
                 status_code=400,
             )
-        password_ok = await asyncio.to_thread(
-            verify_password, body.old_password, user.password_hash
+        pw_error = await _verify_authenticated_password(
+            request, username, body.old_password, user.password_hash
         )
-        if not password_ok:
-            password_attempts.record_failure(attempt_key, now)
-            return JSONResponse(
-                content={"message": "Current password is incorrect"},
-                status_code=401,
-            )
-        password_attempts.reset(attempt_key)
+        if pw_error is not None:
+            return pw_error
 
     # Validate new password strength
     is_valid, error_message = validate_password_strength(body.password)
@@ -1793,7 +1809,15 @@ async def update_role(
             status_code=400,
         )
 
-    User.set_by_id(username, {User.role: body.role})
+    updated = await asyncio.to_thread(
+        lambda: (
+            User.update({User.role: body.role})
+            .where(User.username == username)
+            .execute()
+        )
+    )
+    if updated == 0:
+        return JSONResponse(content={"message": "User not found"}, status_code=404)
     refresh_user_session(request, username)
     _revoke_user_websockets(request, username)
     request.app.config_publisher.publisher.publish("config/auth", None)
@@ -1864,24 +1888,11 @@ async def setup_totp(request: Request, username: str, body: AppPostTotpSetupBody
             status_code=400,
         )
 
-    remote_addr = get_remote_addr(request)
-    attempt_key = f"{username}|{remote_addr}"
-    now = time.time()
-    if password_attempts.is_locked(attempt_key, now):
-        return JSONResponse(
-            content={"message": "Too many failed password attempts. Try again later."},
-            status_code=429,
-        )
-
-    password_ok = await asyncio.to_thread(
-        verify_password, body.password, user.password_hash
+    pw_error = await _verify_authenticated_password(
+        request, username, body.password, user.password_hash
     )
-    if not password_ok:
-        password_attempts.record_failure(attempt_key, now)
-        return JSONResponse(
-            content={"message": "Current password is incorrect"}, status_code=401
-        )
-    password_attempts.reset(attempt_key)
+    if pw_error is not None:
+        return pw_error
 
     secret = generate_totp_secret()
     try:
@@ -2060,29 +2071,15 @@ async def disable_totp(request: Request, username: str, body: AppPostTotpDisable
         return JSONResponse(content={"message": "User not found"}, status_code=404)
 
     if is_self:
-        remote_addr = get_remote_addr(request)
-        attempt_key = f"{username}|{remote_addr}"
-        now = time.time()
-        if password_attempts.is_locked(attempt_key, now):
-            return JSONResponse(
-                content={
-                    "message": "Too many failed password attempts. Try again later."
-                },
-                status_code=429,
-            )
         if not body.password:
             return JSONResponse(
                 content={"message": "Current password is required"}, status_code=400
             )
-        password_ok = await asyncio.to_thread(
-            verify_password, body.password, user.password_hash
+        pw_error = await _verify_authenticated_password(
+            request, username, body.password, user.password_hash
         )
-        if not password_ok:
-            password_attempts.record_failure(attempt_key, now)
-            return JSONResponse(
-                content={"message": "Current password is incorrect"}, status_code=401
-            )
-        password_attempts.reset(attempt_key)
+        if pw_error is not None:
+            return pw_error
 
     def _verify_and_clear() -> tuple[str, int, Any]:
         with _get_totp_user_lock(username):
@@ -2171,24 +2168,11 @@ async def regenerate_totp_recovery_codes(
             status_code=400,
         )
 
-    remote_addr = get_remote_addr(request)
-    attempt_key = f"{username}|{remote_addr}"
-    now = time.time()
-    if password_attempts.is_locked(attempt_key, now):
-        return JSONResponse(
-            content={"message": "Too many failed password attempts. Try again later."},
-            status_code=429,
-        )
-
-    password_ok = await asyncio.to_thread(
-        verify_password, body.password, user.password_hash
+    pw_error = await _verify_authenticated_password(
+        request, username, body.password, user.password_hash
     )
-    if not password_ok:
-        password_attempts.record_failure(attempt_key, now)
-        return JSONResponse(
-            content={"message": "Current password is incorrect"}, status_code=401
-        )
-    password_attempts.reset(attempt_key)
+    if pw_error is not None:
+        return pw_error
 
     def _verify_and_regenerate() -> tuple[str, int, Any]:
         with _get_totp_user_lock(username):

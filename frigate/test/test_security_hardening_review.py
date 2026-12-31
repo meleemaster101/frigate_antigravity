@@ -1660,6 +1660,67 @@ class TestSecurityHardeningHttp(BaseTestHttp):
                 )
                 self.assertIn(r_bad.status_code, (400, 404), bad_name)
 
+    def test_wave8_patch_review_fixes(self):
+        from pydantic import ValidationError
+
+        from frigate.api.defs.request.export_bulk_body import ExportBulkDeleteBody
+        from frigate.api.export import _content_disposition
+
+        # 1. ExportBulkDeleteBody accepts long camera export IDs (>30 chars)
+        # while capping list length at 500.
+        long_id = "backyard_driveway_north_camera_a1b2c3"
+        self.assertGreater(len(long_id), 30)
+        parsed = ExportBulkDeleteBody(ids=[long_id])
+        self.assertEqual(parsed.ids, [long_id])
+        with self.assertRaises(ValidationError):
+            ExportBulkDeleteBody(ids=[f"exp_{i}" for i in range(501)])
+
+        # 2. _content_disposition strips CR, LF, quotes, and backslashes
+        header = _content_disposition('bad"\r\n\\name.zip', "fallback.zip")
+        filename_part = header.split(";")[1]
+        self.assertNotIn("\r", filename_part)
+        self.assertNotIn("\n", filename_part)
+        self.assertNotIn("\\", filename_part)
+        self.assertIn('filename="badname.zip"', header)
+
+        app = self.create_app()
+        with AuthTestClient(app) as client:
+            # 3. PUT /users/nonexistent/role returns 404
+            r_role = client.put(
+                "/users/nonexistent/role",
+                json={"role": "viewer"},
+                headers={"remote-user": "admin", "remote-role": "admin"},
+            )
+            self.assertEqual(r_role.status_code, 404)
+
+            # 4. preview_hour catches OverflowError and preview_ts rejects NaN
+            r_overflow = client.get(
+                "/preview/9999-12/31/23/front_door/America,New_York",
+                headers={"remote-user": "admin", "remote-role": "admin"},
+            )
+            self.assertEqual(r_overflow.status_code, 400)
+            r_nan = client.get(
+                "/preview/front_door/start/nan/end/100",
+                headers={"remote-user": "admin", "remote-role": "admin"},
+            )
+            self.assertEqual(r_nan.status_code, 400)
+
+            # 5. Non-admin POST /exports/batch rejects items exceeding 24 hours
+            r_batch = client.post(
+                "/exports/batch",
+                json={
+                    "items": [
+                        {
+                            "camera": "front_door",
+                            "start_time": 1000,
+                            "end_time": 1000 + 24 * 3600 + 1,
+                        }
+                    ]
+                },
+                headers={"remote-user": "viewer", "remote-role": "viewer"},
+            )
+            self.assertEqual(r_batch.status_code, 400)
+
 
 if __name__ == "__main__":
     unittest.main()

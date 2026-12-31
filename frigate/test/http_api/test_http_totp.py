@@ -190,6 +190,21 @@ class TestSessionDefaultsAndMigration(unittest.TestCase):
             }
             self.assertIn("timeline_camera_timestamp", indexes)
             self.assertIn("event_recognized_license_plate", indexes)
+            self.assertIn("previews_camera_start_time_end_time", indexes)
+            self.assertIn("userreviewstatus_review_segment", indexes)
+
+            router.rollback()
+            indexes_after_045_rb = {
+                row[0]
+                for row in db.execute_sql(
+                    "SELECT name FROM sqlite_master WHERE type='index'"
+                )
+            }
+            self.assertNotIn(
+                "previews_camera_start_time_end_time", indexes_after_045_rb
+            )
+            self.assertNotIn("userreviewstatus_review_segment", indexes_after_045_rb)
+            self.assertIn("timeline_camera_timestamp", indexes_after_045_rb)
 
             router.rollback()
             indexes_after_044_rb = {

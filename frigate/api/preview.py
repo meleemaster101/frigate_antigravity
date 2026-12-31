@@ -2,10 +2,11 @@
 
 import bisect
 import logging
+import math
 import os
 import threading
 from datetime import UTC, datetime, timedelta
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
@@ -30,6 +31,9 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=[Tags.preview])
 
+_MAX_PREVIEW_SPAN_SECONDS = 31 * 86400
+_MAX_PREVIEW_RESULTS = 5000
+
 
 @router.get(
     "/preview/{camera_name}/start/{start_ts}/end/{end_ts}",
@@ -48,6 +52,24 @@ def preview_ts(
     allowed_cameras: list[str] = Depends(get_allowed_cameras_for_filter),
 ):
     """Get all mp4 previews relevant for time period."""
+    if not math.isfinite(start_ts) or not math.isfinite(end_ts) or end_ts < start_ts:
+        return JSONResponse(
+            content={
+                "success": False,
+                "message": "Invalid time range: end_ts must be >= start_ts.",
+            },
+            status_code=400,
+        )
+
+    if end_ts - start_ts > _MAX_PREVIEW_SPAN_SECONDS:
+        return JSONResponse(
+            content={
+                "success": False,
+                "message": "Requested preview time range exceeds maximum of 31 days.",
+            },
+            status_code=400,
+        )
+
     if camera_name != "all":
         if camera_name not in allowed_cameras:
             raise HTTPException(status_code=403, detail="Access denied for camera")
@@ -76,6 +98,7 @@ def preview_ts(
         )
         .where(Previews.camera << camera_list)
         .order_by(Previews.start_time.asc())
+        .limit(_MAX_PREVIEW_RESULTS)
         .dicts()
         .iterator()
     )
@@ -126,15 +149,28 @@ def preview_hour(
 ):
     """Get all mp4 previews relevant for time period given the timezone"""
     parts = year_month.split("-")
-    start_date = (
-        datetime(int(parts[0]), int(parts[1]), int(day), int(hour), tzinfo=UTC)
-        - datetime.now(
-            ZoneInfo(get_normalized_tz_name(tz_name.replace(",", "/")))
-        ).utcoffset()
-    )
-    end_date = start_date + timedelta(hours=1) - timedelta(milliseconds=1)
-    start_ts = start_date.timestamp()
-    end_ts = end_date.timestamp()
+    if len(parts) != 2:
+        return JSONResponse(
+            content={"success": False, "message": "Invalid year_month format."},
+            status_code=400,
+        )
+    try:
+        tz = ZoneInfo(get_normalized_tz_name(tz_name.replace(",", "/")))
+        start_date = (
+            datetime(int(parts[0]), int(parts[1]), int(day), int(hour), tzinfo=UTC)
+            - datetime.now(tz).utcoffset()
+        )
+        end_date = start_date + timedelta(hours=1) - timedelta(milliseconds=1)
+        start_ts = start_date.timestamp()
+        end_ts = end_date.timestamp()
+    except (ValueError, OverflowError, ZoneInfoNotFoundError):
+        return JSONResponse(
+            content={
+                "success": False,
+                "message": "Invalid date or timezone parameter.",
+            },
+            status_code=400,
+        )
 
     return preview_ts(camera_name, start_ts, end_ts, allowed_cameras)
 
@@ -149,7 +185,10 @@ def _get_preview_frame_listing(preview_dir: str) -> list[str]:
     global _preview_listing_cache
 
     # mtime bumps when a frame is added or removed, invalidating the cache
-    mtime = os.stat(preview_dir).st_mtime
+    try:
+        mtime = os.stat(preview_dir).st_mtime
+    except FileNotFoundError:
+        return []
     cached_mtime, files = _preview_listing_cache
     if mtime == cached_mtime:
         return files
@@ -160,7 +199,10 @@ def _get_preview_frame_listing(preview_dir: str) -> list[str]:
         if mtime == cached_mtime:
             return files
 
-        files = sorted(entry.name for entry in os.scandir(preview_dir))
+        try:
+            files = sorted(entry.name for entry in os.scandir(preview_dir))
+        except FileNotFoundError:
+            return []
         _preview_listing_cache = (mtime, files)
         return files
 

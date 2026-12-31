@@ -7,14 +7,14 @@ class ExportBulkDeleteBody(BaseModel):
     """Request body for bulk deleting exports."""
 
     # List of export IDs with at least one element and each element with at least one char
-    ids: conlist(constr(min_length=1), min_length=1)
+    ids: conlist(constr(min_length=1, max_length=128), min_length=1, max_length=500)
 
 
 class ExportBulkReassignBody(BaseModel):
     """Request body for bulk reassigning exports to a case."""
 
     # List of export IDs with at least one element and each element with at least one char
-    ids: conlist(constr(min_length=1), min_length=1)
+    ids: conlist(constr(min_length=1, max_length=128), min_length=1, max_length=500)
     export_case_id: str | None = Field(
         default=None,
         max_length=30,

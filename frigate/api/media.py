@@ -655,7 +655,7 @@ async def recording_clip(
     start_ts: float,
     end_ts: float,
 ):
-    if end_ts < start_ts:
+    if not math.isfinite(start_ts) or not math.isfinite(end_ts) or end_ts < start_ts:
         return JSONResponse(
             content={
                 "success": False,

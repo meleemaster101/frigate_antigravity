@@ -8950,8 +8950,10 @@ components:
         ids:
           items:
             type: string
+            maxLength: 128
             minLength: 1
           type: array
+          maxItems: 500
           minItems: 1
           title: Ids
       type: object
@@ -8964,8 +8966,10 @@ components:
         ids:
           items:
             type: string
+            maxLength: 128
             minLength: 1
           type: array
+          maxItems: 500
           minItems: 1
           title: Ids
         export_case_id:
