@@ -34,7 +34,10 @@ def _parse_host_header(value: str) -> tuple[str, int | None] | None:
 
 
 def origin_allowed(
-    origin: str | None, host: str | None, forwarded_host: str | None
+    origin: str | None,
+    host: str | None,
+    forwarded_host: str | None,
+    scheme: str | None = None,
 ) -> bool:
     """Return True unless a browser sent the request from a foreign origin.
 
@@ -42,7 +45,11 @@ def origin_allowed(
     means a non-browser client. A page cannot add headers to a handshake, so
     X-Forwarded-Host comes from a proxy. When a matching Host or
     X-Forwarded-Host header includes an explicit port, Origin's effective port
-    must match one of those explicit ports.
+    must match one of those explicit ports. When ``scheme`` (e.g. from
+    X-Forwarded-Proto) is ``https``, a non-HTTPS Origin is rejected as a
+    downgrade; an ``https`` Origin is still accepted when ``scheme`` is
+    ``http`` because Frigate's nginx overwrites X-Forwarded-Proto with its own
+    scheme behind TLS-terminating reverse proxies and Home Assistant Ingress.
     """
     if origin is None:
         return True
@@ -51,7 +58,11 @@ def origin_allowed(
     if parsed_origin is None:
         return False
 
-    _, origin_host, origin_port = parsed_origin
+    origin_scheme, origin_host, origin_port = parsed_origin
+    expected_scheme = (scheme or "").split(",")[0].strip().lower()
+    if expected_scheme == "https" and origin_scheme != "https":
+        return False
+
     raw_hosts = ((forwarded_host or "").split(",")[0].strip(), (host or "").strip())
 
     matched_host = False

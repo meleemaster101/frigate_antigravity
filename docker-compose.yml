@@ -41,4 +41,4 @@ services:
     image: eclipse-mosquitto:2.0
     command: mosquitto -c /mosquitto-no-auth.conf # enable no-auth mode
     ports:
-      - "1883:1883"
+      - "127.0.0.1:1883:1883"

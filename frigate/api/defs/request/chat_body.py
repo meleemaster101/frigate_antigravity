@@ -40,7 +40,8 @@ class ChatCompletionRequest(BaseModel):
     """Request for chat completion with tool calling."""
 
     messages: list[ChatMessage] = Field(
-        description="List of messages in the conversation"
+        max_length=100,
+        description="List of messages in the conversation",
     )
     max_tool_iterations: int = Field(
         default=5,

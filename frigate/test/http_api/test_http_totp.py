@@ -182,6 +182,32 @@ class TestSessionDefaultsAndMigration(unittest.TestCase):
             }
             self.assertIn("revokedtoken", tables)
 
+            indexes = {
+                row[0]
+                for row in db.execute_sql(
+                    "SELECT name FROM sqlite_master WHERE type='index'"
+                )
+            }
+            self.assertIn("timeline_camera_timestamp", indexes)
+            self.assertIn("event_recognized_license_plate", indexes)
+
+            router.rollback()
+            indexes_after_044_rb = {
+                row[0]
+                for row in db.execute_sql(
+                    "SELECT name FROM sqlite_master WHERE type='index'"
+                )
+            }
+            self.assertNotIn("timeline_camera_timestamp", indexes_after_044_rb)
+            self.assertNotIn("event_recognized_license_plate", indexes_after_044_rb)
+            tables_after_044_rb = {
+                row[0]
+                for row in db.execute_sql(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            self.assertIn("revokedtoken", tables_after_044_rb)
+
             router.rollback()
             tables_after_043_rb = {
                 row[0]

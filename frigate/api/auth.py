@@ -354,6 +354,9 @@ account_password_attempts = TotpAttemptTracker(
 unknown_user_attempts = TotpAttemptTracker(
     max_attempts=10, window_seconds=300, max_users=5000
 )
+unknown_account_attempts = TotpAttemptTracker(
+    max_attempts=20, window_seconds=300, max_users=5000
+)
 ip_login_attempts = TotpAttemptTracker(
     max_attempts=30, window_seconds=300, max_users=5000
 )
@@ -670,6 +673,7 @@ def set_jwt_cookie(response: Response, cookie_name, encoded_jwt, max_age, secure
         max_age=max_age,
         expires=expires,
         secure=secure,
+        samesite="lax",
     )
 
 
@@ -1415,8 +1419,21 @@ def login(request: Request, body: AppPostLoginBody):
         # so lockout status codes do not enumerate valid usernames, while
         # keeping bogus usernames out of password_attempts.
         if not unknown_user_attempts.try_acquire(attempt_key, now):
+            ip_login_attempts.release_one(remote_addr, now)
             logger.warning(
                 "Login rate-limited for unknown user '%s' from %s", user, remote_addr
+            )
+            return JSONResponse(
+                content={"message": "Too many failed login attempts. Try again later."},
+                status_code=429,
+            )
+        if not unknown_account_attempts.try_acquire(user, now):
+            unknown_user_attempts.release_one(attempt_key, now)
+            ip_login_attempts.release_one(remote_addr, now)
+            logger.warning(
+                "Account login rate-limited for unknown user '%s' from %s",
+                user,
+                remote_addr,
             )
             return JSONResponse(
                 content={"message": "Too many failed login attempts. Try again later."},
@@ -1427,6 +1444,7 @@ def login(request: Request, body: AppPostLoginBody):
             hash_password, password, iterations=auth_config.hash_iterations
         )
         if hashed is None:
+            unknown_account_attempts.release_one(user, now)
             unknown_user_attempts.release_one(attempt_key, now)
             ip_login_attempts.release_one(remote_addr, now)
             return JSONResponse(
@@ -1440,6 +1458,7 @@ def login(request: Request, body: AppPostLoginBody):
         return JSONResponse(content={"message": "Login failed"}, status_code=401)
 
     if not password_attempts.try_acquire(attempt_key, now):
+        ip_login_attempts.release_one(remote_addr, now)
         logger.warning("Login rate-limited for user '%s' from %s", user, remote_addr)
         return JSONResponse(
             content={"message": "Too many failed login attempts. Try again later."},
@@ -1447,6 +1466,7 @@ def login(request: Request, body: AppPostLoginBody):
         )
     if not account_password_attempts.try_acquire(user, now):
         password_attempts.release_one(attempt_key, now)
+        ip_login_attempts.release_one(remote_addr, now)
         logger.warning(
             "Account login rate-limited for user '%s' from %s", user, remote_addr
         )
@@ -2376,6 +2396,7 @@ def _is_cross_origin_stream_request(original_url: str | None, request: Request) 
         request.headers.get("origin"),
         request.headers.get("x-original-host"),
         request.headers.get("x-forwarded-host"),
+        scheme=request.headers.get("x-forwarded-proto"),
     )
 
 

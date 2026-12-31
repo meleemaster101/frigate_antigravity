@@ -460,6 +460,8 @@ class RevokedTokenStore:
         self._lock = threading.Lock()
         self._max_entries = max_entries
         self._revoked: dict[str, int] = {}
+        self._truncated = False
+        self._last_rehydrate: float = 0.0
 
     def _prune(self, now: int) -> None:
         expired = [digest for digest, exp in self._revoked.items() if exp <= now]
@@ -472,20 +474,32 @@ class RevokedTokenStore:
         try:
             from frigate.models import RevokedToken
 
+            if getattr(RevokedToken._meta, "database", None) is None:
+                return
+
             RevokedToken.delete().where(RevokedToken.expires_at <= ts).execute()
-            rows = (
+            rows = list(
                 RevokedToken.select(RevokedToken.token_digest, RevokedToken.expires_at)
                 .where(RevokedToken.expires_at > ts)
                 .order_by(RevokedToken.expires_at.desc())
-                .limit(self._max_entries)
+                .limit(self._max_entries + 1)
             )
-            loaded = {row.token_digest: int(row.expires_at) for row in rows}
+            truncated = len(rows) > self._max_entries
+            loaded = {
+                row.token_digest: int(row.expires_at)
+                for row in rows[: self._max_entries]
+            }
         except Exception:
+            logger.warning(
+                "Failed to load persisted revoked JWTs from SQLite", exc_info=True
+            )
             return
 
         with self._lock:
             self._prune(ts)
             self._revoked.update(loaded)
+            self._truncated = truncated
+            self._last_rehydrate = float(ts)
 
     def revoke(self, token_digest: str, exp: int, now: float | None = None) -> None:
         if not token_digest:
@@ -498,16 +512,20 @@ class RevokedTokenStore:
             while len(self._revoked) >= self._max_entries:
                 oldest = next(iter(self._revoked))
                 del self._revoked[oldest]
+                self._truncated = True
             self._revoked[token_digest] = exp
 
         try:
             from frigate.models import RevokedToken
 
+            if getattr(RevokedToken._meta, "database", None) is None:
+                return
+
             RevokedToken.insert(
                 token_digest=token_digest, expires_at=int(exp)
             ).on_conflict_replace().execute()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to persist revoked JWT digest to SQLite: %s", exc)
 
     def is_revoked(self, token_digest: str, now: float | None = None) -> bool:
         if not token_digest:
@@ -515,9 +533,47 @@ class RevokedTokenStore:
         ts = int(time.time() if now is None else now)
         with self._lock:
             exp = self._revoked.get(token_digest)
-            if exp is None:
+            if exp is not None:
+                if exp <= ts:
+                    del self._revoked[token_digest]
+                    return False
+                return True
+            check_db = self._truncated
+            should_rehydrate = check_db and (ts - self._last_rehydrate >= 60)
+
+        if not check_db:
+            return False
+
+        if should_rehydrate:
+            self.load_from_db(ts)
+            with self._lock:
+                exp = self._revoked.get(token_digest)
+                if exp is not None:
+                    if exp <= ts:
+                        del self._revoked[token_digest]
+                        return False
+                    return True
+                if not self._truncated:
+                    return False
+
+        try:
+            from frigate.models import RevokedToken
+
+            if getattr(RevokedToken._meta, "database", None) is None:
                 return False
-            if exp <= ts:
-                del self._revoked[token_digest]
+
+            row = RevokedToken.get_or_none(RevokedToken.token_digest == token_digest)
+            if row is None:
+                return False
+            db_exp = int(row.expires_at)
+            if db_exp <= ts:
+                RevokedToken.delete().where(
+                    RevokedToken.token_digest == token_digest
+                ).execute()
                 return False
             return True
+        except Exception:
+            logger.warning(
+                "Failed to check persisted revoked JWT in SQLite", exc_info=True
+            )
+            return False

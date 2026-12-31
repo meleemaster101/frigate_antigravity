@@ -8425,6 +8425,7 @@ components:
           items:
             $ref: '#/components/schemas/ChatMessage'
           type: array
+          maxItems: 100
           title: Messages
           description: List of messages in the conversation
         max_tool_iterations:

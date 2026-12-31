@@ -489,6 +489,7 @@ class OriginCheckedWebSocketApplication(WebSocketWSGIApplication):  # type: igno
             environ.get("HTTP_ORIGIN"),
             environ.get("HTTP_HOST"),
             environ.get("HTTP_X_FORWARDED_HOST"),
+            scheme=environ.get("HTTP_X_FORWARDED_PROTO"),
         ):
             logger.warning(
                 "Rejected cross-origin websocket handshake: origin=%s, host=%s, "
@@ -806,7 +807,16 @@ class WebSocketClient(Communicator):
                 role_cache[role_key] = message
             if message is None:
                 continue
-            ws.send(message)
+            try:
+                ws.send(message)
+            except Exception:
+                logger.debug(
+                    "Failed to send websocket message; dropping client", exc_info=True
+                )
+                try:
+                    ws.close()
+                except Exception:
+                    pass
 
     def stop(self) -> None:
         if self.websocket_server is not None:

@@ -379,7 +379,9 @@ async def _execute_search_objects_semantic(
         zone_clauses = [Event.zones.cast("text") % f'*"{zone}"*' for zone in zones]
         clauses.append(reduce(operator.or_, zone_clauses))
 
-    eligible = {e.id: e for e in Event.select().where(reduce(operator.and_, clauses))}
+    eligible = await asyncio.to_thread(
+        lambda: {e.id: e for e in Event.select().where(reduce(operator.and_, clauses))}
+    )
 
     scored: list[tuple[str, float]] = []
     for eid in eligible:
@@ -439,7 +441,7 @@ async def _execute_find_similar_objects(
         return {"error": "missing_event_id", "message": "event_id is required."}
 
     try:
-        anchor = Event.get(Event.id == event_id)
+        anchor = await asyncio.to_thread(Event.get, Event.id == event_id)
     except Event.DoesNotExist:
         return {
             "error": "anchor_not_found",
@@ -549,7 +551,9 @@ async def _execute_find_similar_objects(
         zone_clauses = [Event.zones.cast("text") % f'*"{zone}"*' for zone in zones]
         clauses.append(reduce(operator.or_, zone_clauses))
 
-    eligible = {e.id: e for e in Event.select().where(reduce(operator.and_, clauses))}
+    eligible = await asyncio.to_thread(
+        lambda: {e.id: e for e in Event.select().where(reduce(operator.and_, clauses))}
+    )
 
     # 6. Fuse and rank.
     scored: list[tuple[str, float]] = []
@@ -959,7 +963,7 @@ async def _execute_get_event_image(
         return {"error": "image must be 'thumbnail' or 'snapshot'."}
 
     try:
-        event = Event.get(Event.id == event_id)
+        event = await asyncio.to_thread(Event.get, Event.id == event_id)
     except Event.DoesNotExist:
         return {"error": f"Could not find event {event_id}."}
 
@@ -975,23 +979,31 @@ async def _execute_get_event_image(
             )
         }
 
-    note = None
-    frame = None
-    if image_type == "snapshot":
-        if event.has_snapshot:
-            frame, _ = load_event_snapshot_image(event)
+    def _load_and_encode_image() -> tuple[str | None, str, str | None]:
+        local_note = None
+        local_type = image_type
+        frame = None
+        if local_type == "snapshot":
+            if event.has_snapshot:
+                frame, _ = load_event_snapshot_image(event)
+            if frame is None:
+                local_note = "Snapshot not available; returning the thumbnail instead."
+                local_type = "thumbnail"
+
         if frame is None:
-            note = "Snapshot not available; returning the thumbnail instead."
-            image_type = "thumbnail"
+            thumbnail = get_event_thumbnail_bytes(event)
+            if thumbnail:
+                frame = cv2.imdecode(
+                    np.frombuffer(thumbnail, dtype=np.uint8), cv2.IMREAD_COLOR
+                )
 
-    if frame is None:
-        thumbnail = get_event_thumbnail_bytes(event)
-        if thumbnail:
-            frame = cv2.imdecode(
-                np.frombuffer(thumbnail, dtype=np.uint8), cv2.IMREAD_COLOR
-            )
+        if frame is None:
+            return None, local_type, local_note
 
-    if frame is None:
+        return _encode_frame_data_url(frame), local_type, local_note
+
+    encoded_url, image_type, note = await asyncio.to_thread(_load_and_encode_image)
+    if encoded_url is None:
         return {"error": f"No image is available for event {event_id}."}
 
     result: dict[str, Any] = {
@@ -1011,7 +1023,7 @@ async def _execute_get_event_image(
     if note:
         result["note"] = note
 
-    result["_image_url"] = _encode_frame_data_url(frame)
+    result["_image_url"] = encoded_url
     result["_image_text"] = (
         f"Here is the {image_type} for event {event.id} "
         f"({event.sub_label or event.label} on {event.camera})."

@@ -215,17 +215,40 @@ async def genai_probe(request: Request, body: GenAIProbeBody):
             content={"success": False, "message": "Unknown provider"},
         )
 
+    _SENSITIVE_PROBE_PROVIDER_OPTIONS = frozenset(
+        {
+            "base_url",
+            "azure_endpoint",
+            "api_key",
+            "http_client",
+            "async_client_args",
+            "client_args",
+            "default_headers",
+            "proxy",
+            "transport",
+        }
+    )
+    req_provider_options: dict[str, Any] = dict(body.provider_options or {})
+
     api_key = body.api_key
+    reused_saved_key = False
     if api_key == REDACTED_CREDENTIAL_SENTINEL:
         saved_cfg = (
             request.app.frigate_config.genai.get(body.name) if body.name else None
+        )
+        saved_opts = saved_cfg.provider_options or {} if saved_cfg is not None else {}
+        sensitive_match = all(
+            req_provider_options.get(k) == saved_opts.get(k)
+            for k in _SENSITIVE_PROBE_PROVIDER_OPTIONS
         )
         if (
             saved_cfg is not None
             and body.provider == saved_cfg.provider
             and (body.base_url or "") == (saved_cfg.base_url or "")
+            and sensitive_match
         ):
             api_key = saved_cfg.api_key
+            reused_saved_key = True
         else:
             api_key = None
 
@@ -233,7 +256,19 @@ async def genai_probe(request: Request, body: GenAIProbeBody):
     # provider_options; other plugins use GenAIClient.timeout passed below.
     # Don't inject timeout for Gemini — its HttpOptions interprets the value
     # in milliseconds and would clash with the plugin's own default.
-    probe_provider_options: dict[str, Any] = dict(body.provider_options or {})
+    probe_provider_options: dict[str, Any] = dict(req_provider_options)
+    if reused_saved_key:
+        for forbidden_key in (
+            "base_url",
+            "azure_endpoint",
+            "api_key",
+            "http_client",
+            "async_client_args",
+            "client_args",
+            "proxy",
+            "transport",
+        ):
+            probe_provider_options.pop(forbidden_key, None)
     if body.provider in (GenAIProviderEnum.openai, GenAIProviderEnum.azure_openai):
         probe_provider_options.setdefault("timeout", _PROBE_TIMEOUT_SECONDS)
 

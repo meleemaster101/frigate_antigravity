@@ -85,7 +85,8 @@ class OpenAIClient(GenAIClient):
         if self.genai_config.base_url:
             provider_opts["base_url"] = self.genai_config.base_url
 
-        return {"api_key": self.genai_config.api_key, **provider_opts}
+        provider_opts.pop("api_key", None)
+        return {**provider_opts, "api_key": self.genai_config.api_key}
 
     def _init_provider(self) -> OpenAI:
         """Initialize the client."""

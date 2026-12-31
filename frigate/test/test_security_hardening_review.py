@@ -286,6 +286,7 @@ class TestSecurityHardeningHttp(BaseTestHttp):
         auth_api.password_attempts._attempts.clear()
         auth_api.account_password_attempts._attempts.clear()
         auth_api.unknown_user_attempts._attempts.clear()
+        auth_api.unknown_account_attempts._attempts.clear()
         auth_api.ip_login_attempts._attempts.clear()
         auth_api.logout_attempts._attempts.clear()
         auth_api.consumed_totp_challenges._consumed.clear()
@@ -295,6 +296,7 @@ class TestSecurityHardeningHttp(BaseTestHttp):
         auth_api.password_attempts._attempts.clear()
         auth_api.account_password_attempts._attempts.clear()
         auth_api.unknown_user_attempts._attempts.clear()
+        auth_api.unknown_account_attempts._attempts.clear()
         auth_api.ip_login_attempts._attempts.clear()
         auth_api.logout_attempts._attempts.clear()
         auth_api.consumed_totp_challenges._consumed.clear()
@@ -1453,6 +1455,134 @@ class TestSecurityHardeningHttp(BaseTestHttp):
         disp.config_updater.publish_update.assert_not_called()
         disp._on_camera_notification_suspend("front_door", "999999")
         disp.web_push_client.suspend_notifications.assert_not_called()
+
+    def test_patch_review_fixes(self):
+        from peewee import SqliteDatabase
+
+        from frigate.config import GenAIConfig, GenAIProviderEnum
+        from frigate.const import REDACTED_CREDENTIAL_SENTINEL
+        from frigate.models import RevokedToken
+        from frigate.util.origin import origin_allowed
+
+        # 1. origin_allowed allows HTTPS Origin when nginx reports scheme=http,
+        # blocks HTTP Origin downgrade when scheme=https, and does not reject
+        # custom Origin ports when Host has no explicit port.
+        self.assertTrue(
+            origin_allowed(
+                "https://ha.example.com:8123",
+                "ha.example.com",
+                None,
+                scheme="http",
+            )
+        )
+        self.assertFalse(
+            origin_allowed(
+                "http://frigate.example.com",
+                "frigate.example.com",
+                None,
+                scheme="https",
+            )
+        )
+        self.assertTrue(
+            origin_allowed(
+                "http://frigate.example.com:8080",
+                "frigate.example.com",
+                None,
+                scheme="http",
+            )
+        )
+
+        # 2. RevokedTokenStore falls back to SQLite when truncated and resets
+        # _truncated to False after expired rows are pruned and re-hydrated.
+        tmp_db = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp_db.close()
+        prev_db = RevokedToken._meta.database
+        db = SqliteDatabase(tmp_db.name)
+        RevokedToken.bind(db, bind_refs=False, bind_backrefs=False)
+        try:
+            db.connect()
+            db.create_tables([RevokedToken])
+            store = RevokedTokenStore(max_entries=2)
+            base_ts = 1_700_000_000
+            store.revoke("t1", base_ts + 30, now=base_ts)
+            store.revoke("t2", base_ts + 30, now=base_ts)
+            store.revoke("t3", base_ts + 300, now=base_ts)
+            self.assertTrue(store._truncated)
+            # Evicted token still detected via SQLite fallback
+            self.assertTrue(store.is_revoked("t1", now=base_ts + 5))
+            # After t1 and t2 expire and >=60s passes since last rehydrate,
+            # is_revoked rehydrates and clears _truncated.
+            self.assertFalse(store.is_revoked("t1", now=base_ts + 120))
+            self.assertFalse(store._truncated)
+            self.assertTrue(store.is_revoked("t3", now=base_ts + 120))
+        finally:
+            db.close()
+            if prev_db is None:
+                RevokedToken._meta.database = None
+            else:
+                RevokedToken.bind(prev_db, bind_refs=False, bind_backrefs=False)
+            os.unlink(tmp_db.name)
+
+        # 3. genai_probe reuses saved api_key for benign provider_options edits
+        # and drops api_key when a sensitive option like default_headers changes.
+        app = self.create_app()
+        app.frigate_config.genai = {
+            "main": GenAIConfig(
+                provider=GenAIProviderEnum.openai,
+                api_key="sk-saved-secret",
+                base_url="https://api.example/v1",
+                model="gpt-4o",
+                provider_options={"context_size": 4096},
+                roles=[],
+            )
+        }
+        captured_cfgs = []
+
+        class _FakeProvider:
+            def __init__(self, cfg, timeout=None, validate_model=False):
+                captured_cfgs.append(cfg)
+
+            def list_models(self):
+                return ["m1"]
+
+        with (
+            AuthTestClient(app) as client,
+            patch("frigate.api.app.load_providers"),
+            patch.dict(
+                "frigate.api.app.PROVIDERS",
+                {GenAIProviderEnum.openai: _FakeProvider},
+                clear=False,
+            ),
+        ):
+            r_benign = client.post(
+                "/genai/probe",
+                json={
+                    "name": "main",
+                    "provider": "openai",
+                    "api_key": REDACTED_CREDENTIAL_SENTINEL,
+                    "base_url": "https://api.example/v1",
+                    "provider_options": {"context_size": 8192},
+                },
+                headers={"remote-user": "admin", "remote-role": "admin"},
+            )
+            r_sensitive = client.post(
+                "/genai/probe",
+                json={
+                    "name": "main",
+                    "provider": "openai",
+                    "api_key": REDACTED_CREDENTIAL_SENTINEL,
+                    "base_url": "https://api.example/v1",
+                    "provider_options": {
+                        "context_size": 4096,
+                        "default_headers": {"X-Evil": "1"},
+                    },
+                },
+                headers={"remote-user": "admin", "remote-role": "admin"},
+            )
+        self.assertEqual(r_benign.status_code, 200)
+        self.assertEqual(captured_cfgs[0].api_key, "sk-saved-secret")
+        self.assertEqual(r_sensitive.status_code, 200)
+        self.assertIsNone(captured_cfgs[1].api_key)
 
 
 if __name__ == "__main__":
